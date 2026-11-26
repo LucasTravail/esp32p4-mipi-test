@@ -17,7 +17,7 @@ list(REMOVE_DUPLICATES UI_INCLUDE_DIRS)
 
 idf_component_register(SRCS "main.c" "c2.c" "encoder.c" ${UI_SRCS}
                        INCLUDE_DIRS "." ${UI_INCLUDE_DIRS}
-                       EMBED_FILES "clip.bin" "value_font.ttf" "c2_blink.bin" REQUIRES esp_lcd esp_mm esp_driver_gpio esp_driver_i2c soc esp_system esp_timer esp_driver_uart esp_driver_ledc esp_driver_pcnt esp_adc espressif__esp-serial-flasher lvgl__lvgl)
+                       EMBED_FILES "clip.bin" "value_font.ttf" "c2_blink.bin" REQUIRES esp_lcd esp_mm esp_driver_gpio esp_driver_i2c soc esp_system esp_timer esp_driver_uart esp_driver_ledc esp_driver_pcnt esp_hw_support esp_adc espressif__esp-serial-flasher lvgl__lvgl)
 
 # the generated code includes "lvgl.h"
 if(COMPONENT_LIB)

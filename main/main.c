@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_lcd_mipi_dsi.h"
+#include "esp_ldo_regulator.h"
 #include "esp_lcd_panel_io.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -34,14 +35,7 @@
 
 static const char *TAG = "p4_mipi";
 
-#define PIN_LCD_ENABLE GPIO_NUM_15   // VCI_EN, active high
-#define PIN_LCD_RESET  GPIO_NUM_14   // active low
-#define PIN_LED        GPIO_NUM_21
-
-#define PIN_TP_SDA     GPIO_NUM_7    // I2C_SDA (external 10k pull-up)
-#define PIN_TP_SCL     GPIO_NUM_5    // I2C_SCL (external 10k pull-up)
-#define PIN_TP_RST     GPIO_NUM_3    // TP_RST, active low
-#define PIN_TP_INT     GPIO_NUM_12   // TP_INT, active low
+#include "board.h"   // pin map (V06 / V07)
 #define TP_ADDR        0x5A          // CST9217: 8-bit address 0xB4/0xB5
 
 #define LCD_H 466
@@ -133,6 +127,14 @@ static esp_err_t lcd_start(void)
     gpio_set_level(PIN_LCD_ENABLE, 1);
     vTaskDelay(pdMS_TO_TICKS(50));
 
+#if BOARD_DPHY_LDO
+    // V07: VDD_MIPI_DPHY is fed by the internal LDO_VO3 (pin VDDO_3 -> +2V5 net): it must be switched on at 2.5 V before the DSI bus is created.
+    static esp_ldo_channel_handle_t s_ldo3;
+    esp_ldo_channel_config_t ldo_cfg = { .chan_id = 3, .voltage_mv = 2500 };
+    esp_err_t ldo_err = esp_ldo_acquire_channel(&ldo_cfg, &s_ldo3);
+    cdc_log("lcd: MIPI D-PHY LDO3 2.5 V -> %s", esp_err_to_name(ldo_err));
+    if (ldo_err != ESP_OK) return ldo_err;
+#endif
     esp_lcd_dsi_bus_handle_t bus = NULL;
     esp_lcd_dsi_bus_config_t bus_cfg = {
         .bus_id = 0,
@@ -1031,7 +1033,6 @@ static void caliper_demo_cb(lv_timer_t *t)
 }
 
 // ---- Battery: 1S LiPo on GPIO23 (BAT_ADC) through a 200k/200k divider; icon with 5 invisible 20 % steps ----
-#define PIN_BAT_ADC      GPIO_NUM_23
 #define BAT_DIV          2.0f       // two equal resistors: the pin sees Vbat / 2
 #define BAT_CAL          1.0f       // calibration factor: (multimeter volts at +BATT) / (volts printed in the "battery:" log)
 #define BAT_LOW_PCT      20         // icon turns red below this
@@ -1126,10 +1127,15 @@ static void bat_timer_cb(lv_timer_t *t)
     if (v < 1.0f) return;                                   // nothing connected / ADC failed
     s_bat_v = s_bat_v < 1.0f ? v : s_bat_v * 0.8f + v * 0.2f;
     int pct = bat_percent(s_bat_v);
+#if BOARD_HAS_CHRG
+    int charging = gpio_get_level(PIN_CHRG) == 0;           // charger STAT low = charging
+#else
+    int charging = 0;
+#endif
     static int last_log;
-    if (++last_log >= 5) { last_log = 0; cdc_log("battery: %.2f V -> %d %%", s_bat_v, pct); }
+    if (++last_log >= 5) { last_log = 0; cdc_log("battery: %.2f V -> %d %%%s", s_bat_v, pct, charging ? " (charging)" : ""); }
 #if !BAT_SIM
-    bat_apply(pct, 0);
+    bat_apply(pct, charging);
 #endif
 }
 
@@ -1164,6 +1170,10 @@ static void battery_create(lv_obj_t *scr)
     lv_obj_center(s_bat_bolt);
     lv_obj_add_flag(s_bat_bolt, LV_OBJ_FLAG_HIDDEN);
     bat_adc_init();
+#if BOARD_HAS_CHRG
+    gpio_config_t chrg = { .pin_bit_mask = 1ULL << PIN_CHRG, .mode = GPIO_MODE_INPUT };   // open-drain STAT, external 10k pull-up
+    gpio_config(&chrg);
+#endif
     bat_timer_cb(NULL);
     lv_timer_create(bat_timer_cb, 1000, NULL);
 #if BAT_SIM
@@ -1216,7 +1226,6 @@ enum { D_LEFT, D_RIGHT, D_UP, D_DOWN };       // swipe direction; menu d is reac
 #define NAV_PARALLAX  0.30f
 #define NAV_START_PX  14
 #define IMG_BYTES     (LCD_H * LCD_V * 2)
-#define PIN_TE        GPIO_NUM_13
 
 static uint16_t *s_menu_img[4], *s_home_img;
 static lv_obj_t *s_home_scr, *s_menu_scr[4];

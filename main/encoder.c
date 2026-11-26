@@ -1,7 +1,8 @@
 ﻿// AS5311 magnetic linear encoder, incremental (A/B quadrature) output, decoded by the PCNT peripheral (x4, hardware, no CPU load).
 // Pole pair length 2 mm, 1024 A/B periods per pole pair -> 4096 edges per 2 mm = 2048 counts per mm (0.488 um per count).
-// The Index pulse (GPIO38) is not used. GPIO37/38 are UART0's default pins: the console is disabled in sdkconfig.defaults.
+// The Index pulse is not used. On V06 the pins were GPIO37/38 = UART0's default pins: the console is disabled in sdkconfig.defaults.
 #include <stdint.h>
+#include "board.h"   // pin map (V06 / V07)
 #include "driver/gpio.h"
 #include "driver/pulse_cnt.h"
 #include "freertos/FreeRTOS.h"
@@ -9,8 +10,6 @@
 
 void cdc_log(const char *fmt, ...);
 
-#define PIN_ENC_A          GPIO_NUM_33
-#define PIN_ENC_B          GPIO_NUM_37
 #define ENC_COUNTS_PER_MM  2048     // 4096 edges per 2 mm pole pair
 #define ENC_ENABLE         1        // 0 = firmware never touches the sensor pins (A/B test of the display glitches)
 #define ENC_DIR            1        // set to -1 if the displayed value decreases when the ruler moves the "positive" way

@@ -57,6 +57,23 @@ Wired in the V06 schematic but not used by the firmware: SPI to the C2 (MOSI, MI
 Things that depend on the pin choice: GPIO37/38 are UART0's default pins (console is disabled for that, `sdkconfig.defaults`: re-check
 if the encoder moves); GPIO0 has no external pull-up; the C2 pins (EN/BOOT/UART) must stay consistent with the c2_blink firmware (its UART0 is GPIO20/19 on the C2).
 
+### V07 port: what changed (from the netlists, Caliper_M1_V0.6.net vs V0.7.net) and what the code does about it
+Pins are now in **main/board.h** (`BOARD_V07 1` = V07, 0 = V06); main.c, c2.c and encoder.c include it. V07 P4 pins:
+LCD VCI_EN 11, RESET 10, TE 9; touch SDA 14 / SCL 13 / RST 12 / INT 16; heartbeat LED 7; C2 UART P4 RX 8 / TX 54, EN 44, BOOT 50;
+AS5311 A 39 / B 40 (Index 42, unused); CHRG (charger STAT) 6. Unchanged: BAT_ADC 23, buzzer 43, PWR_OFF 17, PWR_ON 18, main switch 0.
+SPI to the C2 (unused): MOSI 48, MISO 46, CLK 28, CS 52, DataReady 30, Handshake 31 (swapped vs V06).
+- **MIPI D-PHY power changed (critical):** VDD_MIPI_DPHY (pin 41) and VDDO_3 (pin 73 = LDO_VO3 output) are on the new net +2V5. In V06 pin 41 was
+  on +3.3V. The firmware now calls `esp_ldo_acquire_channel(chan 3, 2500 mV)` before `esp_lcd_new_dsi_bus` (`BOARD_DPHY_LDO`, logged as
+  "lcd: MIPI D-PHY LDO3 2.5 V -> ESP_OK"). Without it the screen would stay black on V07. NOT yet tested on the V07 board.
+- **Charger STAT now on GPIO6** (open drain, 10k pull-up to 3V3, LED D1 moved to 3V3): low = charging; the battery icon shows the bolt (`BOARD_HAS_CHRG`).
+  Percentage while charging is still not reliable (voltage-based); a fuel gauge would fix that.
+- Pull-ups added on the PCB: C2 GPIO8 (R51), BOOT_ESP8684 (R55), EN_ESP8684 (R56), SPI_CS (R57), all 10k to 3V3. The C2 pins themselves are the same,
+  so the c2_blink firmware needs no change, but the V07 C2 flash is blank: set `C2_PROBE 1` once to flash it (see below).
+- New 3V7 rail (U11, TPS63802 from VUSB) feeds the display LED+ (U13 pin 2); more decoupling (22 uF x5 on 3V3, 3V7, VUSB).
+- Power path is UNCHANGED: VUSB is still the USB-C VBUS net and the drain of Q12, so the USB -> battery back-feed flaw above is still there.
+- GPIO37/38 are no longer used by the encoder; the UART console stays disabled (logs are on the USB CDC).
+- First flash of a blank V07 board: the P4 shows up as the ROM bootloader (new COM port): `idf.py -p COMx flash`, not `flash_via_1200.py`.
+
 ## Hardware facts / pins (V06)
 LCD: RESET=14, VCI_EN=15, TE=13. Touch: SDA=7 SCL=5 RST=3 INT=12 (poll every 30 ms). P4 LED (heartbeat, 2 Hz) = GPIO21.
 Buzzer: PASSIVE, GPIO43 -> 1k -> 2N7002 gate, buzzer between 3V3 and drain: notes are LEDC PWM (square wave), a steady level is silent.

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "driver/ledc.h"
+#include "board.h"   // pin map (V06 / V07)
 #include "esp_loader.h"
 #include "esp32_port.h"
 #include "driver/gpio.h"
@@ -19,10 +20,6 @@ void encoder_zero(void);
 extern volatile int g_unit_inch;
 
 #define C2_UART      UART_NUM_1
-#define PIN_C2_RX    GPIO_NUM_19   // net TX_ESP8684 (C2 TXD0 -> P4)
-#define PIN_C2_TX    GPIO_NUM_20   // net RX_ESP8684 (P4 -> C2 RXD0)
-#define PIN_C2_EN    GPIO_NUM_32   // EN_ESP8684 (C2 CHIP_EN)
-#define PIN_C2_BOOT  GPIO_NUM_28   // BOOT_ESP8684 (C2 GPIO9)
 
 static esp32_port_t s_port = {
     .port.ops = &esp32_uart_ops,
@@ -105,8 +102,6 @@ static void c2_sync(int baud, int boot_low)
     uart_driver_delete(C2_UART);
 }
 
-#define PIN_BUZZ     GPIO_NUM_43
-#define PIN_PWR_OFF  GPIO_NUM_17   // PWR_OFF: held HIGH to keep the board powered on battery; driven LOW the board cuts its own supply
 #define PWR_HOLD     1
 #define C2_ENABLE    1             // 0 = keep the ESP8684 in reset (no Wi-Fi / BLE radio): test whether the radio bursts disturb the display
 #define POWER_PINS   1             // 0 = firmware never touches PWR_OFF (GPIO17) / PWR_ON (GPIO18): battery test, the board does nothing with them
@@ -201,8 +196,6 @@ static void c2_link_task(void *arg)
     }
 }
 
-#define PIN_MAIN_SW  GPIO_NUM_0    // main switch: no external pull-up -> internal pull-up, pressed = 0
-#define PIN_PWR_ON   GPIO_NUM_18   // "power on" switch: read only, never driven; idles low (external pull-down), goes high when pressed
 
 // Main switch: a sound on each press (not on release). Power switch: no sound on press; held 3 s = power off (see below).
 static const note_t s_snd_unit[] = { {1200,60} };                        // short press of the power switch: mm <-> inch
