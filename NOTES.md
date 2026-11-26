@@ -46,7 +46,18 @@ very poor ground plane, DSI traces with 2 vias each. Next PCB: 4 layers, solid g
   No way today to know "charging" nor a correct % while charging. Next PCB: add a fuel gauge (MAX17048 or BQ27441, I2C) and wire STAT.
 - U9 (buck-boost, 0.47 uH, FB 511k/91k ~ 3.31 V): measured 3.1 V on the bench (overload suspected, measure the board current).
 
-## Hardware facts / pins
+## Board versions: V06 -> V07 (port started 2026-11-26)
+The code above was written and tested on the **V06** board; git tag `v06-final` = last commit for V06. The V07 board has different routing
+(pins moved), so the port is: take the V07 netlist, diff it against the V06 pin map below, and update only the pin `#define`s.
+V06 pin map as used by the code (P4 GPIO): LCD RESET 14 (main.c `PIN_LCD_RESET`), VCI_EN 15 (`PIN_LCD_ENABLE`), TE 13 (`PIN_TE`);
+touch SDA 7 / SCL 5 / RST 3 / INT 12 (`PIN_TP_*`); heartbeat LED 21 (`PIN_LED`); battery ADC 23 (`PIN_BAT_ADC`);
+C2: UART P4 RX 19 / TX 20, EN 32, BOOT 28 (c2.c `PIN_C2_*`); buzzer 43, PWR_OFF 17, main switch 0, PWR_ON 18 (c2.c `PIN_BUZZ`,
+`PIN_PWR_OFF`, `PIN_MAIN_SW`, `PIN_PWR_ON`); AS5311 A 33 / B 37 (encoder.c `PIN_ENC_*`), Index 38 unused.
+Wired in the V06 schematic but not used by the firmware: SPI to the C2 (MOSI, MISO, CLK, CS, DataReady, Handshake), USB1P1 pins.
+Things that depend on the pin choice: GPIO37/38 are UART0's default pins (console is disabled for that, `sdkconfig.defaults`: re-check
+if the encoder moves); GPIO0 has no external pull-up; the C2 pins (EN/BOOT/UART) must stay consistent with the c2_blink firmware (its UART0 is GPIO20/19 on the C2).
+
+## Hardware facts / pins (V06)
 LCD: RESET=14, VCI_EN=15, TE=13. Touch: SDA=7 SCL=5 RST=3 INT=12 (poll every 30 ms). P4 LED (heartbeat, 2 Hz) = GPIO21.
 Buzzer: PASSIVE, GPIO43 -> 1k -> 2N7002 gate, buzzer between 3V3 and drain: notes are LEDC PWM (square wave), a steady level is silent.
 Main switch GPIO0 (internal pull-up, pressed = 0). Power-on switch GPIO18 (pressed = 1, board has its own pull-down, no internal pull).
