@@ -1452,12 +1452,51 @@ static void c2_task(void *arg)
     vTaskDelete(NULL);
 }
 
+#define BRINGUP 1   // 1 = bring-up firmware (LED only), 0 = normal firmware
+#define BRINGUP_BUZZER 0   // 1 = also play a tune every 4 s in bring-up mode
+#define BRINGUP_C2 0       // 1 = flash the ESP8684 (c2_blink.bin: its LED GPIO18 blinks) once at boot, then set back to 0
+
+#if BRINGUP
+void buzzer_test(void);   // c2.c
+void bringup_buttons_task(void *arg);   // c2.c
+#if BRINGUP_C2
+static void bringup_c2_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    c2_probe(1);   // connect to the C2 ROM loader over UART, flash c2_blink.bin at 0x0, reset it (see c2.c)
+    vTaskDelete(NULL);
+}
+#endif
+static void bringup_log_task(void *arg)
+{
+    for (int n = 0;; n++) {
+        cdc_log("bringup: alive %d s, LED on GPIO%d, reset reason %d", n, (int)PIN_LED, (int)esp_reset_reason());
+        if (BRINGUP_BUZZER && n % 4 == 0) {     // buzzer test (GPIO43, passive buzzer: PWM tones), every 4 s
+            cdc_log("bringup: buzzer tune");
+            buzzer_test();
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+#endif
+
 void app_main(void)
 {
     gpio_config_t led = { .pin_bit_mask = 1ULL << PIN_LED, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&led);
     gpio_set_level(PIN_LED, 1);
     xTaskCreate(heartbeat_task, "heartbeat", 2048, NULL, 10, NULL);   // above the LVGL task so it keeps blinking if the display stalls
+#if BRINGUP
+    // Board bring-up: only the P4 LED (GPIO7 on V07) blinks and a line is logged over the USB CDC every second.
+    // No display, ESP8684, power latch, encoder or buzzer. Set BRINGUP to 0 for the normal firmware.
+    usb_start();
+    xTaskCreate(bringup_log_task, "bringup", 6144, NULL, 3, NULL);
+    xTaskCreate(bringup_buttons_task, "buttons", 4096, NULL, 3, NULL);   // main / power switches -> two different buzzer sounds
+#if BRINGUP_C2
+    xTaskCreate(bringup_c2_task, "c2", 8192, NULL, 2, NULL);
+#endif
+    return;   // app_main may return: the heartbeat and log tasks keep running
+#endif
     power_boot();   // takes the power latch (PWR_OFF high) at once and plays the power-on tune (see c2.c)
     encoder_init();   // AS5311 on GPIO33/37 (PCNT); needs the UART console off, see sdkconfig.defaults
 

@@ -26,9 +26,11 @@
 #define PIN_LED   GPIO_NUM_18
 #define AP_SSID   "Caliper-C2"
 #define AP_CHAN   6
+#define C2_BLE    0   // 0 = Bluetooth off (Wi-Fi only); the BLE code is kept below for later
 
 static volatile int s_clients;
 static volatile int s_press;
+static volatile int s_ble_conn;     // 1 while a BLE central is connected: the LED stays steady
 
 static const char PAGE[] =
     "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -132,10 +134,11 @@ static int ble_gap_cb(struct ble_gap_event *ev, void *arg)
 {
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (ev->connect.status == 0) uart_write_bytes(UART_NUM_0, "$CONN\n", 6);
+        if (ev->connect.status == 0) { s_ble_conn = 1; uart_write_bytes(UART_NUM_0, "$CONN\n", 6); }
         else ble_advertise();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
+        s_ble_conn = 0;
         uart_write_bytes(UART_NUM_0, "$DISC\n", 6);
         ble_advertise();
         break;
@@ -158,6 +161,8 @@ static void ble_advertise(void)
     struct ble_gap_adv_params p = { 0 };
     p.conn_mode = BLE_GAP_CONN_MODE_UND;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    p.itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN;      // 30 ms: quick to discover
+    p.itvl_max = BLE_GAP_ADV_FAST_INTERVAL1_MAX;      // 60 ms
     s_ble_adv = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &p, ble_gap_cb, NULL);
 }
 
@@ -224,7 +229,7 @@ void app_main(void)
     gpio_set_level(PIN_LED, 1);
     wifi_ap_start();
     web_start();
-    ble_start();
+    if (C2_BLE) ble_start();
     for (int tick = 0;; tick++) {               // 50 ms ticks
         if (tick % 60 == 0) {                   // every 3 s: BLE status for the P4 log (the C2 has no console)
             char st[80];
@@ -232,7 +237,7 @@ void app_main(void)
                              s_ble_addr, s_ble_adv, s_own_addr_type, (unsigned)esp_get_free_heap_size());
             uart_write_bytes(UART_NUM_0, st, n);
         }
-        int led = s_clients ? 1 : (tick / 5) & 1;
+        int led = (s_clients || s_ble_conn) ? 1 : (tick / 5) & 1;   // blink = running, steady = Wi-Fi client or BLE connected
         if (s_press > 0) { s_press--; led = 0; }    // a button press on the web page blanks the LED briefly
         gpio_set_level(PIN_LED, led);
         vTaskDelay(pdMS_TO_TICKS(50));

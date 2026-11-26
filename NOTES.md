@@ -1,4 +1,4 @@
-# Project notes (state at 2026-10-31, evening) — read this first in a new session
+# Project notes (V07 bring-up in progress, last update 2026-11-27) — read this first in a new session
 
 ESP32-P4 (rev < v3.0), ESP-IDF 5.5.5, LVGL 9.5. Round 466x466 AMOLED (CH13613 / TT151AMC82C, 1 DSI lane @ 250 Mbps,
 do not raise it), CST9217 touch. Digital-caliper UI: round gauge, +/-150 mm = one full turn. A second chip, an ESP8684
@@ -73,6 +73,25 @@ SPI to the C2 (unused): MOSI 48, MISO 46, CLK 28, CS 52, DataReady 30, Handshake
 - Power path is UNCHANGED: VUSB is still the USB-C VBUS net and the drain of Q12, so the USB -> battery back-feed flaw above is still there.
 - GPIO37/38 are no longer used by the encoder; the UART console stays disabled (logs are on the USB CDC).
 - First flash of a blank V07 board: the P4 shows up as the ROM bootloader (new COM port): `idf.py -p COMx flash`, not `flash_via_1200.py`.
+
+### V07 bring-up log (what works now, what we learned)
+**Current firmware = bring-up mode** (`BRINGUP 1` in main.c): P4 LED (GPIO7) blinks 2 Hz, a log line per second on the USB CDC, and one buzzer sound per
+switch on each press (main switch GPIO0 = two short beeps, power switch GPIO18 = rising 3-note chirp, `bringup_buttons_task` in c2.c). No display, no power
+latch, no encoder, no periodic buzzer. The normal firmware (`BRINGUP 0`: LDO3 for the MIPI D-PHY, display, UI, latch, encoder) is NOT tested on V07 yet.
+Flags: `BRINGUP_BUZZER` (tune every 4 s), `BRINGUP_C2 1` = flash the ESP8684 once at boot then set back to 0.
+ESP8684 (V07 chip, MAC C0:5D:89:3F:70:90): Wi-Fi only now (`C2_BLE 0`): open AP "Caliper-C2", its LED (GPIO18) blinks 2 Hz, steady while a client
+is connected. BLE advertising reported OK by the chip but was never seen from a phone/PC: off for now.
+**First flash of a blank V07:** the board has no BOOT/RESET buttons, only test points TP4 (BOOT = GPIO35) and TP1 (RESET = CHIP_PU), TP2/TP3 = GND.
+Short TP4 to GND, touch TP1 to GND, keep TP4 grounded, `idf.py -p COMx flash` (the ROM port only exists while strapped), remove TP4. After that the
+1200-bps trick works: `python scripts\flash_via_1200.py --project-dir . --app-port COM39 --rom-port COM41` (this PC), no strap needed. Chip = ESP32-P4 v1.3.
+**The "board does not boot from flash" problem was a bad solder joint on the EN_DCDC path (P4 pin 79 -> U5 EN)**, fixed by resoldering. Symptoms: ROM
+download mode worked (EN_DCDC is 0 there, the external VDD_HP buck is not needed) but the firmware never started (no LED, no USB, VDDO_PSRAM read ~1 V = average of a
+reset loop). Lessons: ROM mode working says nothing about the VDD_HP buck; measure VDD_HP (~1.1 V) in the RUNNING state. Espressif guideline facts: VDDO_PSRAM = 1.9 V set by
+software (default 0), VDD_FLASH 3.3 V default, VDDO_3/4 default 0, VDD_MIPI_DPHY 2.25-2.75 V (internal regulator recommended), strapping: GPIO35=1 SPI boot,
+GPIO35=0 + GPIO36=1 download (GPIO37/38 any value), EN_DCDC = 0 in download mode / no firmware, 1 Mohm pull-down on USB DP recommended for chip v1.x.
+**To fix in KiCad for the next PCB:** U5 (VDD_HP buck) lost its feedback divider in V07 (R26/R27/C54 were reused for the 3V7 rail): the V06 had 499k + 499k + 22 pF on
+FB_DCDC; the guideline says they must be populated (for chip v3.0+; v1.3 worked with them on V06). Give them new references. Measured on the bench: VDD_HP 1.115 V, FB_DCDC ~0.2-0.3 V.
+Logging helpers used during bring-up are in the session scratchpad only (netlist diff scripts); the netlists are Downloads/Caliper_M1_V0.6.net / V0.7.net.
 
 ## Hardware facts / pins (V06)
 LCD: RESET=14, VCI_EN=15, TE=13. Touch: SDA=7 SCL=5 RST=3 INT=12 (poll every 30 ms). P4 LED (heartbeat, 2 Hz) = GPIO21.

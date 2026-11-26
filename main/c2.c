@@ -158,6 +158,13 @@ static const note_t s_melody[] = {
     {C5,250},{C5,250},{D5,250},{E5,250},{E5,375},{D5,125},{D5,500},
 };
 
+// Bring-up helper (main.c, BRINGUP 1): plays the rising "power on" tune on the buzzer.
+void buzzer_test(void)
+{
+    buzzer_init();
+    buzzer_play(s_snd_on, sizeof(s_snd_on) / sizeof(s_snd_on[0]));
+}
+
 // Lines sent by the C2 firmware on its UART0 (115200): "$BUZZ" = a press on the web page button. Anything else (ROM boot log) is ignored.
 static void c2_link_task(void *arg)
 {
@@ -246,6 +253,35 @@ static void c2_inputs_task(void *arg)
                 press_ok = 0;           // and this press must not toggle the units when released
                 held_ms = 0;
             }
+        }
+        raw_m = m; raw_p = p;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// Bring-up (main.c, BRINGUP 1): one buzzer sound per switch, played on each press.
+// Main switch (GPIO0, internal pull-up, pressed = low): two short beeps. Power-on switch (GPIO18, pressed = high): rising chirp.
+void bringup_buttons_task(void *arg)
+{
+    static const note_t snd_pwr[] = { {600,80},{900,80},{1300,120} };
+    buzzer_init();
+    gpio_config_t in_m = { .pin_bit_mask = 1ULL << PIN_MAIN_SW, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE };
+    gpio_config_t in_p = { .pin_bit_mask = 1ULL << PIN_PWR_ON, .mode = GPIO_MODE_INPUT };   // the board has its own pull-down
+    gpio_config(&in_m);
+    gpio_config(&in_p);
+    int prev_m = 0, prev_p = 0, raw_m = 0, raw_p = 0;
+    for (;;) {
+        int m = gpio_get_level(PIN_MAIN_SW) == 0;
+        int p = gpio_get_level(PIN_PWR_ON) == 1;
+        if (m == raw_m && m != prev_m) {            // two equal 20 ms samples = debounced
+            prev_m = m;
+            cdc_log("buttons: main switch (GPIO%d) %s", (int)PIN_MAIN_SW, m ? "pressed" : "released");
+            if (m) buzzer_play(s_snd_main, sizeof(s_snd_main) / sizeof(s_snd_main[0]));
+        }
+        if (p == raw_p && p != prev_p) {
+            prev_p = p;
+            cdc_log("buttons: power-on switch (GPIO%d) %s", (int)PIN_PWR_ON, p ? "pressed" : "released");
+            if (p) buzzer_play(snd_pwr, sizeof(snd_pwr) / sizeof(snd_pwr[0]));
         }
         raw_m = m; raw_p = p;
         vTaskDelay(pdMS_TO_TICKS(20));

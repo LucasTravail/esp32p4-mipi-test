@@ -3,3 +3,6 @@ managed_components/
 sdkconfig
 sdkconfig.old
 __pycache__/
+build_nopsram/
+sdkconfig_nopsram
+sdkconfig.nopsram
