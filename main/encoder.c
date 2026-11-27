@@ -12,7 +12,7 @@ void cdc_log(const char *fmt, ...);
 
 #define ENC_COUNTS_PER_MM  2048     // 4096 edges per 2 mm pole pair
 #define ENC_ENABLE         1        // 0 = firmware never touches the sensor pins (A/B test of the display glitches)
-#define ENC_DIR            1        // set to -1 if the displayed value decreases when the ruler moves the "positive" way
+#define ENC_DIR            -1       // -1 on the V07 caliper: opening it must give a positive value (it gave negative with +1); flip if mounted the other way
 
 static pcnt_unit_handle_t s_unit;
 static volatile int s_zero;

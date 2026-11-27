@@ -118,7 +118,7 @@ Its LED_ACT is GPIO18 (on the C2). 4 MB flash, MAC C0:5D:89:3F:70:8C, 40 MHz cry
   GPIO17 low (on USB the board stays alive, GPIO17 goes back high after 2 s). Short press = mm <-> inch (`g_unit_inch`, label "mm"/"in",
   inches with 3 decimals), short beep.
 - Main switch (GPIO0): press = zero the measurement (`encoder_zero()`) + two short beeps.
-- AS5311 decoded by PCNT (x4, glitch filter 100 ns, accum_count). `ENC_COUNTS_PER_MM` 2048 (2 mm pole pair, 4096 edges), `ENC_DIR` = +/-1.
+- AS5311 decoded by PCNT (x4, glitch filter 100 ns, accum_count). `ENC_COUNTS_PER_MM` 2048 (2 mm pole pair, 4096 edges), `ENC_DIR` = -1 (opening the caliper gives a positive reading; +1 gave negative).
   NOT yet tested with a real magnetic ruler: check direction and scale. `CALIPER_DEMO` 0 = real reading, 1 = fake sweep. `ENC_ENABLE`.
 - Battery icon is real now (`BAT_SIM 0`): % from a LiPo voltage curve, 5 steps of 20 %. Only valid on battery (USB reads ~4.9 V).
 - Web button "Eteindre" (C2 page) = same as the 3 s power-off. Web button "Buzzer" and BLE connect play Ode to Joy; BLE disconnect = falling arpeggio.
