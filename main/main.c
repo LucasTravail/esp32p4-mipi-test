@@ -1120,6 +1120,28 @@ static void bat_sim_cb(lv_timer_t *t)
     i = (i + 1) % (int)(sizeof(pct) / sizeof(pct[0]));
 }
 
+static int s_bat_pct = 100;         // last battery percentage from the voltage
+static int s_charging;              // 1 while the charger STAT pin says "charging" (filtered)
+
+// Charger STAT (BQ25170, open drain + 10k pull-up): low = charging. Sampled every 200 ms, the state is the majority of the last 5 samples
+// (a blinking STAT, which this charger uses for faults, would otherwise flicker the icon). The bolt appears within ~0.6 s of plugging in.
+static void chrg_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+#if BOARD_HAS_CHRG
+    static uint8_t hist;                                    // bit = 1 when STAT was low
+    hist = (uint8_t)(((hist << 1) | (gpio_get_level(PIN_CHRG) == 0)) & 0x1F);
+    int charging = __builtin_popcount(hist) >= 3;
+    if (charging != s_charging) {
+        s_charging = charging;
+        cdc_log("battery: charger STAT %s -> %s", charging ? "low" : "high", charging ? "charging" : "not charging");
+#if !BAT_SIM
+        bat_apply(s_bat_pct, s_charging);
+#endif
+    }
+#endif
+}
+
 static void bat_timer_cb(lv_timer_t *t)
 {
     (void)t;
@@ -1127,15 +1149,11 @@ static void bat_timer_cb(lv_timer_t *t)
     if (v < 1.0f) return;                                   // nothing connected / ADC failed
     s_bat_v = s_bat_v < 1.0f ? v : s_bat_v * 0.8f + v * 0.2f;
     int pct = bat_percent(s_bat_v);
-#if BOARD_HAS_CHRG
-    int charging = gpio_get_level(PIN_CHRG) == 0;           // charger STAT low = charging
-#else
-    int charging = 0;
-#endif
+    s_bat_pct = pct;
     static int last_log;
-    if (++last_log >= 5) { last_log = 0; cdc_log("battery: %.2f V -> %d %%%s", s_bat_v, pct, charging ? " (charging)" : ""); }
+    if (++last_log >= 5) { last_log = 0; cdc_log("battery: %.2f V -> %d %%%s", s_bat_v, pct, s_charging ? " (charging)" : ""); }
 #if !BAT_SIM
-    bat_apply(pct, charging);
+    bat_apply(pct, s_charging);
 #endif
 }
 
@@ -1176,6 +1194,7 @@ static void battery_create(lv_obj_t *scr)
 #endif
     bat_timer_cb(NULL);
     lv_timer_create(bat_timer_cb, 1000, NULL);
+    lv_timer_create(chrg_timer_cb, 200, NULL);
 #if BAT_SIM
     bat_sim_cb(NULL);
     lv_timer_create(bat_sim_cb, 2500, NULL);
@@ -1452,11 +1471,97 @@ static void c2_task(void *arg)
     vTaskDelete(NULL);
 }
 
-#define BRINGUP 1   // 1 = bring-up firmware (LED only), 0 = normal firmware
+#define BRINGUP 0   // 1 = bring-up firmware (LED only), 0 = normal firmware
 #define BRINGUP_BUZZER 0   // 1 = also play a tune every 4 s in bring-up mode
+#define BRINGUP_DISPLAY 1  // 1 = power the display (LDO3 2.5 V for the MIPI D-PHY, VCI_EN, reset), init it and fill it with blue
 #define BRINGUP_C2 0       // 1 = flash the ESP8684 (c2_blink.bin: its LED GPIO18 blinks) once at boot, then set back to 0
 
+#if BRINGUP && BRINGUP_DISPLAY
+// ---- Display bring-up: supplies in order, panel init, full-screen blue. Each step is logged on the USB CDC. ----
+static void bringup_display_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(8000));   // let the host open the USB log port before the first lines
+    cdc_log("display: step 1/4 supplies: LDO3 = 2.5 V (MIPI D-PHY), VCI_EN GPIO%d high, panel RESET GPIO%d pulse", (int)PIN_LCD_ENABLE, (int)PIN_LCD_RESET);
+    esp_err_t err = lcd_start();   // LDO3 -> VCI_EN -> RESET -> DSI bus -> panel init commands (sleep out, display on)
+    cdc_log("display: lcd_start -> %s, VCI_EN level %d, DSI PHY status 0x%x (lock %d, clk stop %d, lane0 stop %d)", esp_err_to_name(err), gpio_get_level(PIN_LCD_ENABLE),
+            (unsigned)MIPI_DSI_HOST.phy_status.val, (int)MIPI_DSI_HOST.phy_status.phy_lock, (int)MIPI_DSI_HOST.phy_status.phy_stopstateclklane, (int)MIPI_DSI_HOST.phy_status.phy_stopstate0lane);
+    if (err != ESP_OK) vTaskDelete(NULL);
+    vTaskDelay(pdMS_TO_TICKS(300));
+    MIPI_DSI_HOST.cmd_mode_cfg.dcs_lw_tx = 0;     // RAMW/RAMWC in HS
+    MIPI_DSI_HOST.cmd_mode_cfg.ack_rqst_en = 0;   // no bus turn-around after each packet
+    {
+        const uint8_t sw = 0xA5, dbv = 0xFF;      // SWIRE: the CH13613 drives the ELVDD/ELVSS power IC; full brightness
+        esp_lcd_panel_io_tx_param(s_io, 0x6C, &sw, 1);
+        esp_lcd_panel_io_tx_param(s_io, 0x51, &dbv, 1);
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+    cdc_log("display: step 2/4 panel on (SWIRE 0x6C=0xA5, brightness 0x51=0xFF)");
+    static uint16_t row[LCD_H];
+    for (int i = 0; i < LCD_H; i++) row[i] = 0x001F;   // RGB565 pure blue
+    err = set_window(0, 0, LCD_H - 1, LCD_V - 1);
+    g_dsi_to = 0;
+    int64_t t_fill = esp_timer_get_time();
+    dsi_begin();
+    for (int y = 0; y < LCD_V; y++) dsi_pixels(row, LCD_H);
+    cdc_log("display: step 3/4 blue frame sent in %d ms (window %s), DSI FIFO waits that timed out: %d, PHY status 0x%x", (int)((esp_timer_get_time() - t_fill) / 1000),
+            esp_err_to_name(err), (int)g_dsi_to, (unsigned)MIPI_DSI_HOST.phy_status.val);
+    te_probe();                                    // step 4/4: counts the TE edges, proves the panel is scanning
+    cdc_log("display: step 4/4 done: the screen should be fully blue");
+    vTaskDelete(NULL);
+}
+#endif
+
 #if BRINGUP
+// ---- PSRAM self-test: size, then write/read-back of address, 0x55/0xAA and walking-one patterns over (almost) all the free PSRAM ----
+static volatile int g_psram_state;   // 0 = running / not run, 1 = PASS, -1 = FAIL
+static char g_psram_summary[120];    // repeated every 10 s by the bring-up log so it is not missed
+
+static void psram_selftest_task(void *arg)
+{
+    size_t total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM), free_b = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    cdc_log("psram: total %u KB, free %u KB", (unsigned)(total / 1024), (unsigned)(free_b / 1024));
+    if (!total) { cdc_log("psram: FAIL, no PSRAM detected"); g_psram_state = -1; vTaskDelete(NULL); }
+    const size_t chunk = 1u << 20;
+    static uint32_t *blk[40];
+    int nb = 0;
+    while (nb < 40 && heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) > chunk + 262144) {
+        blk[nb] = heap_caps_malloc(chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!blk[nb]) break;
+        nb++;
+    }
+    cdc_log("psram: testing %d MB", nb);
+    const size_t words = chunk / 4;
+    int64_t t_w = 0, t_r = 0;
+    uint32_t errors = 0;
+    for (int pass = 0; pass < 4; pass++) {
+        for (int b = 0; b < nb; b++) {
+            volatile uint32_t *p = blk[b];
+            int64_t t0 = esp_timer_get_time();
+            for (size_t i = 0; i < words; i++) {
+                uint32_t v = pass == 0 ? (uint32_t)(uintptr_t)(p + i) ^ 0xA5A5A5A5u : pass == 1 ? 0x55555555u : pass == 2 ? 0xAAAAAAAAu : (1u << (i & 31));
+                p[i] = v;
+            }
+            int64_t t1 = esp_timer_get_time();
+            for (size_t i = 0; i < words; i++) {
+                uint32_t v = pass == 0 ? (uint32_t)(uintptr_t)(p + i) ^ 0xA5A5A5A5u : pass == 1 ? 0x55555555u : pass == 2 ? 0xAAAAAAAAu : (1u << (i & 31));
+                uint32_t r = p[i];
+                if (r != v) { if (errors < 8) cdc_log("psram: ERROR at %p expected %08x read %08x (pass %d)", (void *)(p + i), (unsigned)v, (unsigned)r, pass); errors++; }
+            }
+            int64_t t2 = esp_timer_get_time();
+            t_w += t1 - t0; t_r += t2 - t1;
+        }
+        cdc_log("psram: pass %d done, errors so far %u", pass, (unsigned)errors);
+    }
+    for (int b = 0; b < nb; b++) heap_caps_free(blk[b]);
+    float mb = (float)nb * 4.0f;   // 4 passes x nb MB
+    cdc_log("psram: %s, %d MB x4 passes, errors %u, write %.1f MB/s, read %.1f MB/s", errors ? "FAIL" : "PASS", nb, (unsigned)errors,
+            t_w ? mb * 1e6f / (float)t_w : 0.0f, t_r ? mb * 1e6f / (float)t_r : 0.0f);
+    snprintf(g_psram_summary, sizeof(g_psram_summary), "psram summary: %s, %d MB x4, errors %u, write %.1f MB/s, read %.1f MB/s", errors ? "FAIL" : "PASS", nb,
+             (unsigned)errors, t_w ? mb * 1e6f / (float)t_w : 0.0f, t_r ? mb * 1e6f / (float)t_r : 0.0f);
+    g_psram_state = errors ? -1 : 1;
+    vTaskDelete(NULL);
+}
+
 void buzzer_test(void);   // c2.c
 void bringup_buttons_task(void *arg);   // c2.c
 #if BRINGUP_C2
@@ -1470,7 +1575,8 @@ static void bringup_c2_task(void *arg)
 static void bringup_log_task(void *arg)
 {
     for (int n = 0;; n++) {
-        cdc_log("bringup: alive %d s, LED on GPIO%d, reset reason %d", n, (int)PIN_LED, (int)esp_reset_reason());
+        cdc_log("bringup: alive %d s, LED on GPIO%d, reset reason %d, psram %s", n, (int)PIN_LED, (int)esp_reset_reason(), g_psram_state > 0 ? "PASS" : g_psram_state < 0 ? "FAIL" : "testing/not run");
+        if (g_psram_summary[0] && n % 10 == 0) cdc_log("%s", g_psram_summary);
         if (BRINGUP_BUZZER && n % 4 == 0) {     // buzzer test (GPIO43, passive buzzer: PWM tones), every 4 s
             cdc_log("bringup: buzzer tune");
             buzzer_test();
@@ -1491,6 +1597,10 @@ void app_main(void)
     // No display, ESP8684, power latch, encoder or buzzer. Set BRINGUP to 0 for the normal firmware.
     usb_start();
     xTaskCreate(bringup_log_task, "bringup", 6144, NULL, 3, NULL);
+#if BRINGUP_DISPLAY
+    xTaskCreate(bringup_display_task, "disp_test", 8192, NULL, 4, NULL);
+#endif
+    xTaskCreate(psram_selftest_task, "psram_test", 4096, NULL, 2, NULL);   // PSRAM self-test at boot, result in the log
     xTaskCreate(bringup_buttons_task, "buttons", 4096, NULL, 3, NULL);   // main / power switches -> two different buzzer sounds
 #if BRINGUP_C2
     xTaskCreate(bringup_c2_task, "c2", 8192, NULL, 2, NULL);

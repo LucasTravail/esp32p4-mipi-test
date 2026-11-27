@@ -75,7 +75,15 @@ SPI to the C2 (unused): MOSI 48, MISO 46, CLK 28, CS 52, DataReady 30, Handshake
 - First flash of a blank V07 board: the P4 shows up as the ROM bootloader (new COM port): `idf.py -p COMx flash`, not `flash_via_1200.py`.
 
 ### V07 bring-up log (what works now, what we learned)
-**Current firmware = bring-up mode** (`BRINGUP 1` in main.c): P4 LED (GPIO7) blinks 2 Hz, a log line per second on the USB CDC, and one buzzer sound per
+**State on V07 (2026-11-27): the normal firmware (`BRINGUP 0`, current setting) runs on the V07 with a display connected**: LDO3 2.5 V for the MIPI D-PHY, supplies
+checked with a multimeter, blue-screen test passed, TE 12 edges (60 Hz), touch CST9217 found at 0x5A on SDA 14 / SCL 13, LVGL UI drawn. PSRAM self-test (bring-up mode) PASS: 31 MB x4
+passes, 0 errors, ~63 MB/s write / ~57 MB/s read (HEX 200 MHz). The display module (TT151AMC82C spec, in Downloads) takes VBAT 3.4 V+ (3V7 rail), VDD 2.7-3.6 V, VDDIO 1.65-3.6 V; the
+board feeds VDD/VDDIO from 3.3 V. Without a panel connected the DSI lane hangs waiting for the bus turn-around (FIFO never drains, a frame takes ~66 s): not a fault.
+Charger status: STAT (BQ25170) is on GPIO6 (`BOARD_HAS_CHRG`), low = charging, filtered over 5 samples of 200 ms, bolt on the battery icon + a log line
+"battery: charger STAT low -> charging". **Not tested with a real battery, and probably not useful on this board:** with USB plugged `+BATT` is forced to ~4.4-4.9 V by the
+shared VUSB net (Q12 body diode, or Q12 itself when the latch is held), above the charger's 4.2 V regulation, so it will likely never charge and the LiPo can be overcharged. Do not
+connect a LiPo and USB together until the power path is fixed. Safe functional test of the icon: USB only, briefly pull the CHRG net (cathode of D1) to GND, the bolt must appear.
+**Bring-up mode** (`BRINGUP 1` in main.c): P4 LED (GPIO7) blinks 2 Hz, a log line per second on the USB CDC, and one buzzer sound per
 switch on each press (main switch GPIO0 = two short beeps, power switch GPIO18 = rising 3-note chirp, `bringup_buttons_task` in c2.c). No display, no power
 latch, no encoder, no periodic buzzer. The normal firmware (`BRINGUP 0`: LDO3 for the MIPI D-PHY, display, UI, latch, encoder) is NOT tested on V07 yet.
 Flags: `BRINGUP_BUZZER` (tune every 4 s), `BRINGUP_C2 1` = flash the ESP8684 once at boot then set back to 0.
