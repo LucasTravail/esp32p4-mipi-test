@@ -200,7 +200,7 @@ extern volatile int g_unit_inch;                   // main.c
 extern volatile int g_bat_pct, g_bat_charging;     // main.c: battery state, sent to the phone
 int encoder_mm100(void);                           // encoder.c
 
-static const note_t s_snd_conn[] = { {1175,60},{1568,110} };    // a phone connected over BLE: short rising chime
+static const note_t s_snd_conn[] = { {520,30},{563,30},{609,30},{660,30},{715,30},{774,30},{839,30},{908,30},{984,30},{1065,30},{1154,30},{1250,30}, {0,40}, {880,220} };   // phone connected: a low rising swell then one mid note (matches the wave)
 static const note_t s_snd_disc[] = { {1568,60},{1175,110} };    // ... disconnected: falling chime
 static const note_t s_snd_cmd[]  = { {1568,50} };               // a command from the phone
 
@@ -221,10 +221,37 @@ static void c2_stream_task(void *arg)
     }
 }
 
+// Guided measurement (app_guided.c): the phone commands arrive as "$CMDX <hex>", the captures go back as "$CAP <type> <mm100> <label>"
+void guided_command(const uint8_t *b, int len);
+void guided_disconnect(void);
+volatile int g_ble_event;          // 1 = a phone just connected, 2 = just disconnected: the UI shows a short banner, then clears it
+volatile int g_ble_connected;      // 1 while a phone is connected (shown on the Connexion screen)
+void c2_send_capture(int type, int mm100, const char *label)
+{
+    char b[40];
+    int n = snprintf(b, sizeof(b), "$CAP %d %d %s\n", type, mm100, label ? label : "");
+    uart_write_bytes(C2_UART, b, n);
+}
+
+void sleep_activity(void);              // sleep.c
+int sleep_screen_off(void);
+
+// Auto power-off (sleep.c): the "switching off" melody, then the latch is released. Returns only if the board stays powered (USB).
+void power_off_now(void)
+{
+    buzzer_play(s_snd_off, sizeof(s_snd_off) / sizeof(s_snd_off[0]));
+    vTaskDelay(pdMS_TO_TICKS(800));                     // let the melody finish before the supply drops
+    if (POWER_PINS) {
+        gpio_set_level(PIN_PWR_OFF, !PWR_HOLD);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        gpio_set_level(PIN_PWR_OFF, PWR_HOLD);
+    }
+}
+
 static void c2_link_task(void *arg)
 {
-    char line[48];
-    char last_ble[48] = "";
+    char line[96];
+    char last_ble[96] = "";
     int n = 0;
     uart_flush_input(C2_UART);
     for (;;) {
@@ -234,8 +261,18 @@ static void c2_link_task(void *arg)
             line[n] = 0;
             for (int i = 0; i < n; i++) if (line[i] < 32 || line[i] > 126) line[i] = '.';
             if (n && (strncmp(line, "$BLE", 4) != 0 || strcmp(line, last_ble) != 0)) cdc_log("c2 rx: %s", line);   // the 3 s status line only when it changes
+            if (strncmp(line, "$BLE", 4) == 0) { const char *cp = strstr(line, "conn="); if (cp) g_ble_connected = atoi(cp + 5) != 0; }   // status line every 3 s keeps the state right
             if (strncmp(line, "$BLE", 4) == 0) { strncpy(last_ble, line, sizeof(last_ble) - 1); last_ble[sizeof(last_ble) - 1] = 0; }
-            if (strncmp(line, "$CMD", 4) == 0) {                        // a command written by the phone: 1 zero, 2 mm/inch, 3 beep
+            if (strncmp(line, "$CMD", 4) == 0 || strstr(line, "$CONN") || strstr(line, "$DISC")) sleep_activity();   // the phone is talking: wake / restart the idle timers
+            if (strncmp(line, "$CMDX ", 6) == 0) {                      // protocol v2 commands (guided measurement)
+                uint8_t cb[20];
+                int cn = 0;
+                for (const char *h = line + 6; h[0] && h[1] && cn < 20; h += 2) {
+                    char t[3] = { h[0], h[1], 0 };
+                    cb[cn++] = (uint8_t)strtoul(t, NULL, 16);
+                }
+                if (cn) guided_command(cb, cn);
+            } else if (strncmp(line, "$CMD", 4) == 0) {                        // a command written by the phone: 1 zero, 2 mm/inch, 3 beep
                 int op = atoi(line + 4);
                 if (op == 1) encoder_zero();
                 else if (op == 2) g_unit_inch = !g_unit_inch;
@@ -252,10 +289,15 @@ static void c2_link_task(void *arg)
                 uart_flush_input(C2_UART);
             } else if (strstr(line, "$DISC")) {
                 cdc_log("c2: BLE disconnected");
+                g_ble_connected = 0;
+                g_ble_event = 2;
+                guided_disconnect();
                 buzzer_play(s_snd_disc, sizeof(s_snd_disc) / sizeof(s_snd_disc[0]));
                 uart_flush_input(C2_UART);
             } else if (strstr(line, "$CONN")) {
                 cdc_log("c2: BLE connected");
+                g_ble_connected = 1;
+                g_ble_event = 1;
                 buzzer_play(s_snd_conn, sizeof(s_snd_conn) / sizeof(s_snd_conn[0]));
             }
             n = 0;
@@ -278,7 +320,7 @@ static void c2_inputs_task(void *arg)
     gpio_config_t in_p = { .pin_bit_mask = 1ULL << PIN_PWR_ON, .mode = GPIO_MODE_INPUT };   // no internal pull: the board already has its own pull-down
     gpio_config(&in_m);
     if (POWER_PINS) gpio_config(&in_p);
-    int prev_m = -1, prev_p = -1, raw_m = -1, raw_p = -1, armed = 0, held_ms = 0, press_ok = 0;
+    int prev_m = -1, prev_p = -1, raw_m = -1, raw_p = -1, armed = 0, held_ms = 0, press_ok = 0, swallow = 0;
     for (;;) {
         int m = gpio_get_level(PIN_MAIN_SW) == 0;   // 1 = pressed
         int p = POWER_PINS ? gpio_get_level(PIN_PWR_ON) == 1 : 0;    // 1 = pressed
@@ -286,7 +328,10 @@ static void c2_inputs_task(void *arg)
             if (prev_m >= 0) cdc_log("inputs: main switch (GPIO0) %s", m ? "pressed" : "released");
             if (prev_m >= 0 && m) {
                 void (*hook)(void) = g_main_button_hook;      // an open app (Qualite) takes the button over
-                if (hook) hook();
+                const int was_off = sleep_screen_off();       // a press that wakes the screen only wakes it
+                sleep_activity();
+                if (was_off) { /* wake only */ }
+                else if (hook) hook();
                 else {
                     encoder_zero();                           // main switch press: zero the measurement
                     buzzer_play(s_snd_main, sizeof(s_snd_main) / sizeof(s_snd_main[0]));
@@ -297,9 +342,11 @@ static void c2_inputs_task(void *arg)
         if (p == raw_p && p != prev_p) {
             if (prev_p >= 0) cdc_log("inputs: power-on switch (GPIO18) %s", p ? "pressed" : "released");
             if (p) {
+                swallow = sleep_screen_off();       // the second button wakes the screen at once; that press does not toggle the units
+                sleep_activity();
                 press_ok = armed;       // the press that switched the board on means nothing
             } else {
-                if (POWER_PINS && press_ok && held_ms < 3000) {        // short press: millimetres <-> inches
+                if (POWER_PINS && press_ok && !swallow && held_ms < 3000) {        // short press: millimetres <-> inches
                     g_unit_inch = !g_unit_inch;
                     cdc_log("units: %s", g_unit_inch ? "inch" : "mm");
                     buzzer_play(s_snd_unit, sizeof(s_snd_unit) / sizeof(s_snd_unit[0]));

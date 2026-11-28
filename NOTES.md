@@ -151,7 +151,29 @@ Apps (watch_ui.c `k_apps`): **Qualite** (app_qc.c, teal): 0 clean zero prompt (a
 (`nav_app_home`). Other apps (Musique, Photos, Meteo, Sante, Carte, Messages, Reglages) only play a note. New app = a screen in its own file + an `open` entry in `k_apps`.
 Neon Pulse (ChatGPT-generated theme) was tried and abandoned. `UI_CALIPER` / `UI_MIRE`, `USE_LVGL` in main.c.
 
+## Guided measurement (BLE protocol v2, app_guided.c)
+Phone commands 0x10/0x11/0x12 -> C2 `$CMDX <hex>` -> `guided_command()` (queue) -> an LVGL timer runs the screen (blue, `ui_zero_prompt` then `ui_motion`); the main button is taken over
+(`g_main_button_hook`), captures go back as `$CAP <type> <mm100> <label>` -> Capture characteristic (UUID ...0004) notify. The round cross button cancels (type 2). Disconnect ends the session.
+Flashed and command path verified from a PC (bleak, scratchpad guided_test.py); the capture notifications need a real main-button press. Entraxe app (app_entraxe.c, orange) and `ui_motion.c`
+(two arcs that breathe and turn with the caliper while a value is adjusted) are in too; `ui_icons.c` only holds the Entraxe list icon.
+
+## Apps, navigation and effects added after the guided measurement
+Apps (watch_ui.c `k_apps`): Qualite (teal), Usinage (indigo, app_usi.c: target + tolerance, "A ENLEVER" amber / OK green / "TROP ENLEVE" red, Exterieur / Interieur),
+Entraxe (orange), Vis (purple, app_vis.c: Vis / Taraudage x Metrique / Pouces, ISO + UNC/UNF tables, tapped hole compares the minor diameter D - 1.0825 p),
+Bord (pink, app_bord.c: hole centre to edge = material + d/2), Calcul (green, app_calc.c: /2 /3 /4, - mes, + mes, Trace = set the jaws on the result).
+Shared UI: `ui_home.c` curved home band hugging the bottom edge (rounded ends, no pressed effect, can be "selected" with a white rim: result screens select it after 1.5 s and the main
+button then goes home), `ui_pick.c` choose with the caliper (nothing highlighted at first, first 2.5 mm move highlights choice 1, further moves go on, main button confirms; the apps list
+scrolls the same way, 2.5 mm per app, `CAL_STEP`), `ui_motion.c` arcs while adjusting, `ui_zero.c` zero prompt, `ui_icons.c` list icons.
+Screens: swipe down = Connexion (Bluetooth state, product name, battery), swipe right = A propos (board.h: PRODUCT_NAME, PRODUCT_RANGE_MM, FW_VERSION, HW_VERSION).
+BLE name is "Linea mesure 150" (blink.c DEV_NAME, keep in sync with board.h; reflash the C2 with the C2_PROBE 1 flow after changing it).
+Sleep (sleep.c): screen off (brightness 0) after 30 s without activity (move > 0.1 mm, touch, button, phone command), woken by any of them (second button wakes without toggling the units),
+power off after 5 min with a beep; never when plugged in (charger STAT, USB enumerated, or cell voltage above 4.3 V because the USB supply back-feeds the cell on this board).
+Connection effect (wave_fx.c, main.c `wave_play`): one soft blue wave drawn live behind the interface (UI copy `s_shadow` composited under the wave), rendered on the other core, ~28 fps;
+a short contracting version on disconnect; the connect sound is a low rising swell then one note (c2.c `s_snd_conn`). The LVGL task plays it (`g_wave_req`), never inside a timer callback.
+Calibration: ENC_COUNTS_PER_MM 506.8 (22.00 and 7.90 mm bearings read 24.00 and 8.75 at 468.58); a ~0.2 mm constant offset may remain (zero with fully closed jaws).
+Known: after a flash the USB port sometimes does not come back (replug); the C2 flash flow is C2_PROBE 1 in main.c, flash, wait "flashed and verified", C2_PROBE 0, flash.
+
 ## Next ideas
-Phone app (Flutter, repo `caliper-app`) with the guided measurement flow (docs/BLE_PROTOCOL.md "Planned"); on the caliper: the "measure request" screen + Capture characteristic;
+Phone app (Flutter, repo `caliper-app`): test the guided measurement on a real phone;
 Test the AS5311 with a real magnetic ruler (direction, scale, noise); calibrate `BAT_CAL`; fix the power path and the charger indication
 (see above, new PCB); BLE visibility; decide what the web page should show (position, battery); real menus; 60 fps (frame write ~24 ms).

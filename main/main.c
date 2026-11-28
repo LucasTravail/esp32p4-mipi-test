@@ -14,6 +14,7 @@
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_ldo_regulator.h"
 #include "esp_lcd_panel_io.h"
+void sleep_activity(void);                             // sleep.c: a touch / button / movement wakes the screen
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_cdc_acm.h"
@@ -445,6 +446,23 @@ static void nav_poll(void);
 
 volatile int g_lvgl_pause;   // set by c2.c while it flashes the ESP8684 (the UI stays frozen, the P4 crashed when both ran)
 
+// Screen on / off for the sleep mode (sleep.c). LVGL is paused around the DCS write so it cannot collide with a frame being sent.
+// SLEEP_DISPOFF 1 also sends display off / on (0x28 / 0x29); with 0 only the brightness goes to 0 (the AMOLED shows black = no emission).
+#define SLEEP_DISPOFF 0
+void display_power(int on)
+{
+    g_lvgl_pause = 1;
+    vTaskDelay(pdMS_TO_TICKS(50));                       // let a frame in flight finish
+    const uint8_t dbv = on ? 0xFF : 0x00;
+    if (on && SLEEP_DISPOFF) esp_lcd_panel_io_tx_param(s_io, 0x29, NULL, 0);
+    esp_lcd_panel_io_tx_param(s_io, 0x51, &dbv, 1);
+    if (!on && SLEEP_DISPOFF) esp_lcd_panel_io_tx_param(s_io, 0x28, NULL, 0);
+    g_lvgl_pause = 0;
+}
+
+volatile int g_wave_req;                     // set by the UI (watch_ui.c): 1 = connect wave, 2 = disconnect wave; played here, outside any LVGL callback
+void wave_play(int mode);
+
 static void lvgl_task(void *arg)
 {
     for (;;) {
@@ -453,6 +471,7 @@ static void lvgl_task(void *arg)
         int64_t t0 = esp_timer_get_time();
         uint32_t wait_ms = lv_timer_handler();
         g_lv_us += esp_timer_get_time() - t0;
+        if (g_wave_req) { const int w = g_wave_req; g_wave_req = 0; wave_play(w == 1 ? 0 : 1); continue; }
         static int64_t last;
         if (t0 - last > 2000000) {
             cdc_log("perf: handler %d ms, flush %d ms (%d flushes, %d px) per 2 s", (int)(g_lv_us / 1000),
@@ -1041,6 +1060,7 @@ static adc_cali_handle_t s_adc_cali;
 static adc_channel_t s_bat_ch;
 static lv_obj_t *s_bat_body, *s_bat_nub, *s_bat_fill;
 static float s_bat_v;               // filtered battery voltage
+volatile float g_bat_v;             // same, read by sleep.c (USB detection)
 static int s_bat_level = -1, s_bat_red = -1;
 #define BAT_W 44                    // icon geometry (px)
 #define BAT_H 22
@@ -1150,6 +1170,7 @@ static void bat_timer_cb(lv_timer_t *t)
     float v = bat_read_volts();
     if (v < 1.0f) return;                                   // nothing connected / ADC failed
     s_bat_v = s_bat_v < 1.0f ? v : s_bat_v * 0.8f + v * 0.2f;
+    g_bat_v = s_bat_v;
     int pct = bat_percent(s_bat_v);
     s_bat_pct = pct;
     g_bat_pct = pct;
@@ -1261,6 +1282,7 @@ static int g_nav_frames, g_nav_us;
 lv_obj_t *watch_screen_apps(void);       // watch_ui.c: swipe left
 lv_obj_t *watch_screen_control(void);    // swipe up
 lv_obj_t *watch_screen_notifs(void);     // swipe down
+void watch_conn_refresh(void);           // watch_ui.c
 lv_obj_t *watch_screen_widgets(void);    // swipe right
 
 __attribute__((unused)) static lv_obj_t *nav_menu_create(const char *title, const char *arrow, uint32_t col)
@@ -1350,6 +1372,65 @@ static void nav_frame(const uint16_t *A, const uint16_t *B, int dir, int o)
     g_nav_frames++;
 }
 
+// Shockwave animation (wave_fx.c): drawn live, row by row, straight into the panel like the swipe transitions. mode 0 = connect, 1 = disconnect.
+// Called from the LVGL task (nothing else writes to the panel meanwhile); the screen is repainted by LVGL afterwards.
+void wave_init(void);
+int wave_begin_frame(float t, int mode);
+void wave_row(uint16_t *out, int y);
+float wave_duration(int mode);
+int sleep_screen_off(void);
+
+typedef struct { uint16_t *buf; float t; int mode; TaskHandle_t waiter; } wave_job_t;
+static wave_job_t s_wjob;
+static TaskHandle_t s_wtask;
+static uint16_t *s_wbuf[2];
+void wave_render_over(uint16_t *buf, const uint16_t *ui, float t, int mode);
+
+static void wave_worker(void *arg)                 // renders the next frame while the current one goes to the panel
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        wave_render_over(s_wjob.buf, s_shadow, s_wjob.t, s_wjob.mode);
+        xTaskNotifyGive(s_wjob.waiter);
+    }
+}
+
+void wave_play(int mode)
+{
+    wave_init();
+    if (!s_wbuf[0]) {
+        s_wbuf[0] = heap_caps_malloc((size_t)LCD_H * LCD_V * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_wbuf[1] = heap_caps_malloc((size_t)LCD_H * LCD_V * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (!s_wbuf[0] || !s_wbuf[1] || !s_shadow) return;
+    if (!s_wtask) xTaskCreate(wave_worker, "wave", 4096, NULL, 4, &s_wtask);
+    for (int i = 0; i < 30 && sleep_screen_off(); i++) vTaskDelay(pdMS_TO_TICKS(10));    // the screen is waking up: let its brightness commands finish first
+    vTaskDelay(pdMS_TO_TICKS(100));
+    const int FPS = 30;                            // one frame every second panel refresh (60 Hz)
+    const int total = (int)(wave_duration(mode) * (float)FPS);
+    const int64_t t0 = esp_timer_get_time();
+    s_capture = true;                              // LVGL keeps running but only updates the copy of the screen: this loop is the only writer to the panel
+    lv_timer_handler();
+    wave_render_over(s_wbuf[0], s_shadow, 0.0f, mode);
+    for (int i = 0; i < total; i++) {
+        lv_timer_handler();                        // the interface stays alive (the reading keeps moving, the banner appears)
+        if (i + 1 < total) {                       // the other core composes the next frame (wave behind the interface) meanwhile
+            s_wjob = (wave_job_t){ s_wbuf[(i + 1) & 1], (float)(i + 1) / (float)FPS, mode, xTaskGetCurrentTaskHandle() };
+            xTaskNotifyGive(s_wtask);
+        }
+        const uint16_t *f = s_wbuf[i & 1];
+        te_wait();
+        set_window(0, 0, LCD_H - 1, LCD_V - 1);
+        dsi_begin();
+        for (int y = 0; y < LCD_V; y++) dsi_pixels(f + y * LCD_H, LCD_H);
+        if (i + 1 < total) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
+    s_capture = false;
+    const int ms = (int)((esp_timer_get_time() - t0) / 1000);
+    cdc_log("wave: %d frames in %d ms (%d ms/frame)", total, ms, total ? ms / total : 0);
+    lv_obj_invalidate(lv_screen_active());         // plain interface again
+}
+
 static int nav_progress(int dir, int x0, int y0)     // finger travel along the swipe direction
 {
     int p = dir == D_LEFT ? x0 - s_tx : dir == D_RIGHT ? s_tx - x0 : dir == D_UP ? y0 - s_ty : s_ty - y0;
@@ -1407,6 +1488,7 @@ static void nav_poll(void)
     touch_poll();
     if (s_tpress && !was) { x0 = s_tx; y0 = s_ty; }
     was = s_tpress;
+    if (s_tpress) sleep_activity();                          // a touch wakes the screen / restarts the idle timers
     if (s_app_active || !s_tpress || !s_shadow) return;
     int dx = s_tx - x0, dy = s_ty - y0, dir;
     // inside a menu the way back needs a longer, clearly straight swipe, so that scrolling a list or tapping never leaves the menu by accident
@@ -1422,6 +1504,7 @@ static void nav_poll(void)
             memcpy(s_home_img, s_shadow, IMG_BYTES);
             s_cur = dir;
             lv_screen_load(s_menu_scr[dir]);
+            if (dir == D_DOWN) watch_conn_refresh();     // the Connexion screen shows the live state at once
         } else {
             s_cur = -1;
             lv_screen_load(s_home_scr);
@@ -1455,6 +1538,9 @@ void nav_app_close(void)
     lv_obj_invalidate(lv_screen_active());
 }
 
+void guided_init(void);                              // app_guided.c
+void sleep_start(void);                              // sleep.c: screen sleep + auto power-off
+void watch_toast_init(void);                         // watch_ui.c: connection banner
 static void nav_init(lv_obj_t *home)
 {
     s_shadow = heap_caps_aligned_alloc(64, IMG_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1703,6 +1789,9 @@ void app_main(void)
     lv_screen_load(UI_START_SCREEN_CREATE());
     video_button_create(lv_screen_active());
 #if UI_CALIPER
+    guided_init();                                   // phone-driven guided measurement (app_guided.c)
+    sleep_start();
+    watch_toast_init();
     nav_init(caliper_create());
 #endif
 #else

@@ -11,7 +11,9 @@
 
 void cdc_log(const char *fmt, ...);
 
-#define ENC_COUNTS_PER_MM  468.58   // calibrated on the V07 caliper: 100 mm real read 22.88 mm at the theoretical 2048 counts/mm (= 46858 counts) -> 2048 * 22.88 / 100.
+// Calibrated against a reference caliper with two bearings: 22.00 mm read 24.00 and 7.90 mm read 8.75 at 468.58 counts/mm -> slope 1.0816
+// (a small constant +0.2 mm remains: zero taken with jaws not perfectly closed). Previous value, from 100 mm read 22.88: 468.58.
+#define ENC_COUNTS_PER_MM  506.8
                                     // Theory would be 2048 (4096 edges per 2 mm pole pair): the ruler/sensor pitch is not 2 mm. Re-check at other lengths (linearity).
 #define ENC_LOG            1        // log the raw counts since the last zero (4 lines/s at most, only while it changes): used for calibration
 #define ENC_ENABLE         1        // 0 = firmware never touches the sensor pins (A/B test of the display glitches)

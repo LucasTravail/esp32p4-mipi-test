@@ -15,7 +15,7 @@ foreach(h ${UI_HDRS})
 endforeach()
 list(REMOVE_DUPLICATES UI_INCLUDE_DIRS)
 
-idf_component_register(SRCS "ui_zero.c" "app_qc.c" "main.c" "c2.c" "encoder.c" "watch_ui.c" "app_qc.c" "ui_zero.c" ${UI_SRCS}
+idf_component_register(SRCS "ui_zero.c" "app_qc.c" "main.c" "c2.c" "encoder.c" "watch_ui.c" "app_qc.c" "app_entraxe.c" "ui_icons.c" "ui_motion.c" "app_guided.c" "app_vis.c" "app_bord.c" "app_usi.c" "app_calc.c" "sleep.c" "ui_home.c" "ui_pick.c" "wave_fx.c" "ui_zero.c" ${UI_SRCS}
                        INCLUDE_DIRS "." ${UI_INCLUDE_DIRS}
                        EMBED_FILES "clip.bin" "value_font.ttf" "c2_blink.bin" REQUIRES esp_lcd esp_mm esp_driver_gpio esp_driver_i2c soc esp_system esp_timer esp_driver_uart esp_driver_ledc esp_driver_pcnt esp_hw_support esp_adc espressif__esp-serial-flasher lvgl__lvgl)
 
@@ -23,3 +23,6 @@ idf_component_register(SRCS "ui_zero.c" "app_qc.c" "main.c" "c2.c" "encoder.c" "
 if(COMPONENT_LIB)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE LV_LVGL_H_INCLUDE_SIMPLE)
 endif()
+
+# the shockwave effect (wave_fx.c) computes ~55 000 pixels per frame: build it for speed whatever the project optimisation level is
+set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/wave_fx.c PROPERTIES COMPILE_OPTIONS "-O3")

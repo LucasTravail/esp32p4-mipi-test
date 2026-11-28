@@ -7,6 +7,9 @@
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "lvgl.h"
+#include "board.h"                      // PRODUCT_NAME, PRODUCT_RANGE_MM, FW_VERSION, HW_VERSION
+#define STR_(x) STR2_(x)
+#define STR2_(x) #x
 
 void ui_beep(unsigned hz, unsigned ms);   // c2.c: short buzzer sound, played from its own task
 void encoder_zero(void);                  // encoder.c
@@ -102,28 +105,37 @@ static lv_obj_t *round_icon(lv_obj_t *parent, int d, uint32_t col, const char *s
     lv_obj_set_style_border_width(c, 0, 0);
     lv_obj_set_style_pad_all(c, 0, 0);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);   // taps go to the parent
-    lv_obj_t *l = lv_label_create(c);
-    lv_label_set_text(l, sym);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(l, lv_color_white(), 0);
-    lv_obj_center(l);
+    if (sym) {                                   // sym == NULL: the caller draws its own pictogram inside
+        lv_obj_t *l = lv_label_create(c);
+        lv_label_set_text(l, sym);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_color(l, lv_color_white(), 0);
+        lv_obj_center(l);
+    }
     return c;
 }
 
 // ---- Apps (swipe left): a curved, snapping list of round-icon pills, each plays its own note when tapped ----
 #define APP_W 350   // app pill size (a bit bigger: easier to hit)
 #define APP_H 94
-void qc_app_open(void);   // app_qc.c
-typedef struct { const char *name; const char *sym; uint32_t col; unsigned hz; void (*open)(void); } app_t;
+void qc_app_open(void);        // app_qc.c
+void entraxe_app_open(void);   // app_entraxe.c
+void ui_icon_entraxe(lv_obj_t *circle);   // ui_icons.c
+void ui_icon_vis(lv_obj_t *circle);
+void ui_icon_bord(lv_obj_t *circle);
+void bord_app_open(void);      // app_bord.c
+void usi_app_open(void);       // app_usi.c
+void ui_icon_calc(lv_obj_t *circle);
+void calc_app_open(void);      // app_calc.c
+void vis_app_open(void);       // app_vis.c
+typedef struct { const char *name; const char *sym; uint32_t col; unsigned hz; void (*open)(void); void (*draw)(lv_obj_t *); } app_t;
 static const app_t k_apps[] = {
     { "Qualite",  LV_SYMBOL_OK,       0x00C7BE, 523, qc_app_open },     // quality control against a reference piece
-    { "Musique",  LV_SYMBOL_AUDIO,    0xFF2D55, 587 },
-    { "Photos",   LV_SYMBOL_IMAGE,    0xAF52DE, 659 },
-    { "Meteo",    LV_SYMBOL_TINT,     0x32ADE6, 784 },
-    { "Sante",    LV_SYMBOL_CHARGE,   0x34C759, 880 },
-    { "Carte",    LV_SYMBOL_GPS,      0x30B0C7, 1047 },
-    { "Messages", LV_SYMBOL_BELL,     0xFFCC00, 1175 },
-    { "Reglages", LV_SYMBOL_SETTINGS, 0x8E8E93, 1319 },
+    { "Usinage",  LV_SYMBOL_SETTINGS, 0x5E5CE6, 698, usi_app_open },        // machine down to a target dimension, check with the caliper
+    { "Entraxe",  NULL,               0xFF9500, 587, entraxe_app_open, ui_icon_entraxe },    // centre distance of two holes: its own pictogram
+    { "Vis",      NULL,               0xAF52DE, 659, vis_app_open, ui_icon_vis },     // thread identification (screw / tapped hole)
+    { "Bord",     NULL,               0xFF2D55, 784, bord_app_open, ui_icon_bord },   // distance from a hole centre to the edge of the part
+    { "Calcul",   NULL,               0x30D158, 1047, calc_app_open, ui_icon_calc },   // calculator fed by the caliper: minus, divide, trace
 };
 
 static void app_click_cb(lv_event_t *e)
@@ -162,6 +174,84 @@ static void apps_scroll_cb(lv_event_t *e)
     }
 }
 
+// ---- Caliper navigation of the apps list: as soon as the list is shown (opened by the usual swipe) the caliper scrolls it too, next to the
+// touch screen: 2.5 mm of travel = one app, the main button opens the highlighted app. Both inputs work together: the caliper only nudges the
+// current position, so a finger scroll is simply taken over from where it stopped. ----
+extern void (*volatile g_main_button_hook)(void);   // c2.c
+int encoder_mm100(void);                  // encoder.c
+#define CAL_STEP 250                      // 1/100 mm of travel per app (2.5 mm)
+static lv_obj_t *s_apps_scr, *s_apps_list;
+static volatile int s_sel_req;
+static int s_cal_mode, s_cal_anchor, s_cal_sel, s_cal_busy;
+
+static void cal_on_main(void)             // inputs task: just a flag
+{
+    s_sel_req = 1;
+}
+
+static int cal_count(void)
+{
+    return (int)(sizeof(k_apps) / sizeof(k_apps[0]));
+}
+
+static int cal_from_scroll(void)          // the app nearest to the middle, from the real scroll position
+{
+    int idx = (lv_obj_get_scroll_y(s_apps_list) + (APP_H + 14) / 2) / (APP_H + 14);
+    if (idx < 0) idx = 0;
+    if (idx >= cal_count()) idx = cal_count() - 1;
+    return idx;
+}
+
+static void cal_nav_tick(lv_timer_t *t)
+{
+    (void)t;
+    const int shown = lv_screen_active() == s_apps_scr;
+    if (!shown) {
+        if (s_cal_mode) {
+            s_cal_mode = 0;
+            s_sel_req = 0;
+            if (g_main_button_hook == cal_on_main) g_main_button_hook = NULL;     // an app that was just opened keeps its own hook
+        }
+        return;
+    }
+    const int m = encoder_mm100();
+    if (!s_cal_mode) {                                      // the list has just appeared
+        s_cal_mode = 1;
+        s_cal_anchor = m;
+        s_cal_busy = 0;
+        s_sel_req = 0;
+        s_cal_sel = cal_from_scroll();
+        g_main_button_hook = cal_on_main;
+        return;
+    }
+    if (s_cal_busy > 0) s_cal_busy -= 50;
+    else s_cal_sel = cal_from_scroll();                     // a finger moved the list: follow it
+    if (s_sel_req) {
+        s_sel_req = 0;
+        const app_t *a = &k_apps[s_cal_sel];
+        ui_beep(a->hz, 70);
+        if (a->open) {
+            s_cal_mode = 0;
+            g_main_button_hook = NULL;
+            a->open();
+        }
+        return;
+    }
+    int d = m - s_cal_anchor, steps = d >= 0 ? d / CAL_STEP : -((-d) / CAL_STEP);
+    if (steps) {                                            // nudge the selection, keep the remainder of the travel
+        s_cal_anchor += steps * CAL_STEP;
+        int want = s_cal_sel + steps;
+        if (want < 0) want = 0;
+        if (want >= cal_count()) want = cal_count() - 1;
+        if (want != s_cal_sel) {
+            s_cal_sel = want;
+            s_cal_busy = 300;                               // our own scroll animation is running
+            lv_obj_scroll_to_y(s_apps_list, want * (APP_H + 14), LV_ANIM_ON);
+            ui_beep(1568, 25);                              // a tick per app
+        }
+    }
+}
+
 lv_obj_t *watch_screen_apps(void)
 {
     lv_obj_t *scr = base_screen(0x000000, NULL);             // black: same look as the main screen
@@ -188,6 +278,7 @@ lv_obj_t *watch_screen_apps(void)
         lv_obj_add_flag(p, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SNAPPABLE);
         lv_obj_add_event_cb(p, app_click_cb, LV_EVENT_CLICKED, (void *)a);
         lv_obj_t *ic = round_icon(p, APP_H - 20, a->col, a->sym);
+        if (a->draw) a->draw(ic);
         lv_obj_align(ic, LV_ALIGN_LEFT_MID, 10, 0);
         lv_obj_t *n = lv_label_create(p);
         lv_label_set_text(n, a->name);
@@ -195,6 +286,9 @@ lv_obj_t *watch_screen_apps(void)
         lv_obj_set_style_text_color(n, lv_color_white(), 0);
         lv_obj_align(n, LV_ALIGN_LEFT_MID, APP_H + 4, 0);
     }
+    s_apps_scr = scr;
+    s_apps_list = list;
+    lv_timer_create(cal_nav_tick, 50, NULL);
     lv_obj_add_event_cb(list, apps_scroll_cb, LV_EVENT_SCROLL, NULL);
     lv_obj_update_layout(list);
     lv_obj_send_event(list, LV_EVENT_SCROLL, NULL);          // initial curve, before the first scroll
@@ -283,96 +377,141 @@ lv_obj_t *watch_screen_control(void)
     return scr;
 }
 
-// ---- Notifications (swipe down): three decorative cards ----
+// ---- Connexion (swipe down, formerly notifications): Bluetooth state, product name, battery. Updated live while the screen is open ----
+extern volatile int g_ble_connected;      // c2.c
+extern volatile int g_bat_pct, g_bat_charging;   // main.c
+static lv_obj_t *s_bt_icon, *s_bt_sub, *s_bat_sub;
+
+void watch_conn_refresh(void)
+{
+    if (!s_bt_icon) return;
+    const int c = g_ble_connected;
+    lv_obj_set_style_bg_color(s_bt_icon, lv_color_hex(c ? 0x0A84FF : 0x4A4F63), 0);
+    const char *t = c ? "Connecte" : "Non connecte";
+    if (strcmp(lv_label_get_text(s_bt_sub), t) != 0) lv_label_set_text(s_bt_sub, t);
+    lv_obj_set_style_text_color(s_bt_sub, lv_color_hex(c ? 0x34C759 : COL_DIM), 0);
+    char b[48];
+    snprintf(b, sizeof(b), "%d %%  %s", g_bat_pct, g_bat_charging ? "en charge" : "sur batterie");
+    if (strcmp(lv_label_get_text(s_bat_sub), b) != 0) lv_label_set_text(s_bat_sub, b);
+}
+
+static void conn_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    watch_conn_refresh();
+}
+
+static lv_obj_t *info_card(lv_obj_t *scr, int y, uint32_t col, const char *sym, const char *title, const char *sub, lv_obj_t **icon, lv_obj_t **sub_lbl)
+{
+    lv_obj_t *c = card(scr, 340, 84, COL_CARD);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, y);
+    lv_obj_t *ic = round_icon(c, 58, col, sym);
+    lv_obj_align(ic, LV_ALIGN_LEFT_MID, 13, 0);
+    lv_obj_t *t = lv_label_create(c);
+    lv_label_set_text(t, title);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(t, lv_color_white(), 0);
+    lv_obj_align(t, LV_ALIGN_TOP_LEFT, 84, 12);
+    lv_obj_t *w = lv_label_create(c);
+    lv_label_set_text(w, sub);
+    lv_obj_set_style_text_font(w, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(w, lv_color_hex(COL_DIM), 0);
+    lv_obj_align(w, LV_ALIGN_BOTTOM_LEFT, 84, -10);
+    if (icon) *icon = ic;
+    if (sub_lbl) *sub_lbl = w;
+    return c;
+}
+
 lv_obj_t *watch_screen_notifs(void)
 {
-    lv_obj_t *scr = base_screen(0x2A1A10, "Notifications");
-    static const struct { const char *sym, *title, *when; uint32_t col; } k[3] = {
-        { LV_SYMBOL_OK,      "Mesure terminee", "il y a 2 min", 0x34C759 },
-        { LV_SYMBOL_BATTERY_3, "Batterie 80 %", "il y a 1 h",   0xFF9500 },
-        { LV_SYMBOL_DOWNLOAD, "Mise a jour",    "hier",         0x0A84FF },
-    };
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *c = card(scr, 340, 84, COL_CARD);
-        lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 104 + i * 94);
-        lv_obj_t *ic = round_icon(c, 58, k[i].col, k[i].sym);
-        lv_obj_align(ic, LV_ALIGN_LEFT_MID, 13, 0);
-        lv_obj_t *t = lv_label_create(c);
-        lv_label_set_text(t, k[i].title);
-        lv_obj_set_style_text_font(t, &lv_font_montserrat_28, 0);
-        lv_obj_set_style_text_color(t, lv_color_white(), 0);
-        lv_obj_align(t, LV_ALIGN_TOP_LEFT, 84, 12);
-        lv_obj_t *w = lv_label_create(c);
-        lv_label_set_text(w, k[i].when);
-        lv_obj_set_style_text_font(w, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_color(w, lv_color_hex(COL_DIM), 0);
-        lv_obj_align(w, LV_ALIGN_BOTTOM_LEFT, 84, -10);
-    }
+    lv_obj_t *scr = base_screen(0x10202A, "Connexion");
+    info_card(scr, 104, 0x4A4F63, LV_SYMBOL_BLUETOOTH, "Bluetooth", "", &s_bt_icon, &s_bt_sub);
+    info_card(scr, 198, 0x0A84FF, LV_SYMBOL_EYE_OPEN, "Nom", PRODUCT_NAME " " STR_(PRODUCT_RANGE_MM), NULL, NULL);
+    info_card(scr, 292, 0xFF9500, LV_SYMBOL_BATTERY_3, "Batterie", "", NULL, &s_bat_sub);
+    watch_conn_refresh();
+    lv_timer_create(conn_timer_cb, 300, NULL);
     return scr;
 }
 
-// ---- Widgets (swipe right): clock + three activity rings ----
-static lv_obj_t *s_clock, *s_date;
-
-static void clock_update(void)
+// ---- A propos (swipe right): product, software version and date, hardware, radio ----
+static void about_row(lv_obj_t *scr, int y, const char *label, const char *value)
 {
-    static int base_min = -1;
-    if (base_min < 0) {                                       // "set at flash time": the clock starts at the build time
-        int h = 0, m = 0;
-        sscanf(__TIME__, "%d:%d", &h, &m);
-        base_min = h * 60 + m;
-    }
-    int now = (base_min + (int)(lv_tick_get() / 60000)) % (24 * 60);
-    lv_label_set_text_fmt(s_clock, "%02d:%02d", now / 60, now % 60);
-}
-
-static void clock_timer_cb(lv_timer_t *t)
-{
-    (void)t;
-    clock_update();
-}
-
-static lv_obj_t *ring(lv_obj_t *scr, int d, uint32_t col, int pct)
-{
-    lv_obj_t *a = lv_arc_create(scr);
-    lv_obj_set_size(a, d, d);
-    lv_obj_center(a);
-    lv_arc_set_rotation(a, 270);
-    lv_arc_set_bg_angles(a, 0, 360);
-    lv_arc_set_range(a, 0, 100);
-    lv_arc_set_value(a, pct);
-    lv_obj_remove_style(a, NULL, LV_PART_KNOB);
-    lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(a, 24, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(a, 24, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(a, lv_color_hex(0x262833), LV_PART_MAIN);
-    lv_obj_set_style_arc_color(a, lv_color_hex(col), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(a, true, LV_PART_MAIN);
-    return a;
+    lv_obj_t *c = card(scr, 320, 66, COL_CARD);
+    lv_obj_align(c, LV_ALIGN_TOP_MID, 0, y);
+    lv_obj_t *l = lv_label_create(c);
+    lv_label_set_text(l, label);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(COL_DIM), 0);
+    lv_obj_align(l, LV_ALIGN_TOP_LEFT, 32, 8);
+    lv_obj_t *v = lv_label_create(c);
+    lv_label_set_text(v, value);
+    lv_obj_set_style_text_font(v, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(v, lv_color_white(), 0);
+    lv_obj_align(v, LV_ALIGN_TOP_LEFT, 32, 26);
 }
 
 lv_obj_t *watch_screen_widgets(void)
 {
     lv_obj_t *scr = base_screen(0x1B1030, NULL);
-    ring(scr, 420, 0xFF375F, 78);       // move
-    ring(scr, 360, 0x30D158, 62);       // exercise
-    ring(scr, 300, 0x0A84FF, 41);       // stand
-    s_clock = lv_label_create(scr);
-    lv_obj_set_style_text_font(s_clock, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(s_clock, lv_color_white(), 0);
-    lv_obj_align(s_clock, LV_ALIGN_CENTER, 0, -34);
-    s_date = lv_label_create(scr);
-    lv_label_set_text(s_date, "8 432 pas");
-    lv_obj_set_style_text_font(s_date, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(s_date, lv_color_hex(0xFF375F), 0);
-    lv_obj_align(s_date, LV_ALIGN_CENTER, 0, 18);
-    lv_obj_t *hr = lv_label_create(scr);
-    lv_label_set_text(hr, LV_SYMBOL_PLUS "  72 bpm");
-    lv_obj_set_style_text_font(hr, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(hr, lv_color_hex(0x30D158), 0);
-    lv_obj_align(hr, LV_ALIGN_CENTER, 0, 62);
-    clock_update();
-    lv_timer_create(clock_timer_cb, 10000, NULL);
+    about_row(scr, 52, "Produit", PRODUCT_NAME " " STR_(PRODUCT_RANGE_MM));
+    about_row(scr, 126, "Logiciel  -  " __DATE__, "v" FW_VERSION);
+    about_row(scr, 200, "Pied a coulisse  -  course " STR_(PRODUCT_RANGE_MM) " mm", "Carte " HW_VERSION);
+    about_row(scr, 274, "Bluetooth LE  -  radio ESP8684", "Protocole v2");
+    lv_obj_t *t = lv_label_create(scr);
+    lv_label_set_text(t, "A propos");
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(t, lv_color_hex(COL_DIM), 0);
+    lv_obj_align(t, LV_ALIGN_BOTTOM_MID, 0, -40);
     return scr;
+}
+
+// ---- Short banner over whatever screen is shown when a phone connects / disconnects (same moment as the beep) ----
+extern volatile int g_ble_event;          // c2.c
+static lv_obj_t *s_toast, *s_toast_lbl, *s_toast_icon;
+static int s_toast_ms;
+
+extern volatile int g_wave_req;           // main.c: the LVGL task plays the wave (behind the interface) right after this timer
+void wave_init(void);
+
+static void toast_cb(lv_timer_t *t)
+{
+    (void)t;
+    const int ev = g_ble_event;
+    if (ev) {
+        g_ble_event = 0;
+        g_wave_req = ev;                      // connect: one soft blue wave behind the interface; disconnect: a short contracting one
+        const int on = ev == 1;
+        lv_obj_set_style_bg_color(s_toast_icon, lv_color_hex(on ? 0x0A84FF : 0x4A4F63), 0);
+        lv_label_set_text(s_toast_lbl, on ? "Connecte" : "Deconnecte");
+        lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_toast);
+        s_toast_ms = 1600;
+    } else if (s_toast_ms > 0) {
+        s_toast_ms -= 50;
+        if (s_toast_ms <= 0) lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void watch_toast_init(void)               // call once after LVGL is up
+{
+    wave_init();                          // builds the radius / angle tables now (about 0.3 s) rather than at the first connection
+    s_toast = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_toast, 280, 64);
+    lv_obj_set_style_radius(s_toast, 32, 0);
+    lv_obj_set_style_bg_color(s_toast, lv_color_hex(0x1F2333), 0);
+    lv_obj_set_style_bg_opa(s_toast, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_toast, 2, 0);
+    lv_obj_set_style_border_color(s_toast, lv_color_hex(0x0A84FF), 0);
+    lv_obj_set_style_pad_all(s_toast, 0, 0);
+    lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(s_toast, LV_ALIGN_TOP_MID, 0, 56);
+    s_toast_icon = round_icon(s_toast, 44, 0x0A84FF, LV_SYMBOL_BLUETOOTH);
+    lv_obj_align(s_toast_icon, LV_ALIGN_LEFT_MID, 10, 0);
+    s_toast_lbl = lv_label_create(s_toast);
+    lv_label_set_text(s_toast_lbl, "");
+    lv_obj_set_style_text_font(s_toast_lbl, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(s_toast_lbl, lv_color_white(), 0);
+    lv_obj_align(s_toast_lbl, LV_ALIGN_LEFT_MID, 66, 0);
+    lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    lv_timer_create(toast_cb, 50, NULL);
 }

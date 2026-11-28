@@ -21,9 +21,13 @@ void encoder_zero(void);
 void ui_beep(unsigned hz, unsigned ms);                  // c2.c
 void nav_app_open(lv_obj_t *scr);                        // main.c
 void nav_app_home(void);
+lv_obj_t *ui_home_create(lv_obj_t *parent, uint32_t col, uint32_t col_pressed, const char *sym, float half_span_deg, lv_event_cb_t cb);   // ui_home.c
 const lv_image_dsc_t *ui_bg_dithered(uint32_t top);      // watch_ui.c
 lv_obj_t *ui_zero_prompt_create(lv_obj_t *parent, uint32_t accent);   // ui_zero.c
 void ui_zero_prompt_run(lv_obj_t *box, bool run);
+lv_obj_t *ui_motion_create(lv_obj_t *parent, uint32_t accent);   // ui_motion.c: two arcs that move while a value is being adjusted
+void ui_motion_run(lv_obj_t *m, bool run);
+void ui_motion_drive(lv_obj_t *m, float degrees);
 
 #define QC_COL      0x00C7BE   // the app colour (teal), used by the app list too
 #define GEAR        100        // 1/100 mm of caliper travel per 1/100 mm of adjustment: 1 mm of travel = 0.01 mm
@@ -41,6 +45,7 @@ void ui_zero_prompt_run(lv_obj_t *box, bool run);
 enum { ST_ZERO, ST_REF, ST_ADJ, ST_TOL, ST_RUN };
 
 static lv_obj_t *s_scr, *s_step, *s_title, *s_val, *s_sub, *s_hint, *s_dot, *s_prompt;
+static lv_obj_t *s_motion;
 static lv_obj_t *s_ring[3];
 static lv_timer_t *s_timer;
 static lv_font_t *s_big;
@@ -88,7 +93,7 @@ static void set_state(int st)
     s_state = st;
     s_last_ok = -1;
     s_ang_f = 0;
-    static const char *k_step[] = { "DEPART", "1 / 4", "2 / 4", "3 / 4", "4 / 4" };
+    static const char *k_step[] = { "", "1 / 4", "2 / 4", "3 / 4", "4 / 4" };
     static const char *k_title[] = { "Remise a zero", "Reference", "Valeur exacte", "Tolerance", "Controle" };
     static const char *k_hint[] = {
         "Poussez le coulisseau tout a gauche,\npuis appuyez sur le bouton principal",
@@ -103,6 +108,7 @@ static void set_state(int st)
     lv_obj_set_style_text_color(s_val, lv_color_white(), 0);
     lv_obj_set_style_text_color(s_sub, lv_color_hex(0xBFD8D6), 0);
     ring_show(st == ST_RUN);
+    if (s_motion) ui_motion_run(s_motion, st == ST_ADJ || st == ST_TOL);    // adjusting a value: two arcs move on the sides of the screen
     if (st == ST_RUN) place_dot(0);               // the marker starts at the top (the tolerance centre)
     ui_zero_prompt_run(s_prompt, st == ST_ZERO);
     if (st == ST_ZERO) lv_obj_add_flag(s_val, LV_OBJ_FLAG_HIDDEN); else lv_obj_remove_flag(s_val, LV_OBJ_FLAG_HIDDEN);
@@ -138,6 +144,7 @@ static void tick(lv_timer_t *t)
         break;
     case ST_ADJ:
         s_adj = (m - s_anchor) / GEAR;                       // sliding the caliper turns the value, geared down
+        ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));       // the arcs turn with the caliper
         fmt_mm(a, sizeof(a), s_ref_raw + s_adj, 0);
         set_text(s_val, a);
         fmt_mm(a, sizeof(a), s_ref_raw, 0);
@@ -147,6 +154,7 @@ static void tick(lv_timer_t *t)
         break;
     case ST_TOL:
         s_tol = TOL_DEFAULT + (m - s_anchor) / GEAR;
+        ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));
         if (s_tol < 1) s_tol = 1;
         if (s_tol > TOL_MAX) s_tol = TOL_MAX;
         fmt_mm(a, sizeof(a), s_tol, 0);
@@ -209,6 +217,7 @@ static void home_cb(lv_event_t *e)
     g_main_button_hook = NULL;                  // the main button goes back to "zero"
     lv_timer_pause(s_timer);
     ui_zero_prompt_run(s_prompt, false);        // stop the animations
+    ui_motion_run(s_motion, false);
     nav_app_home();                             // straight to the main (gauge) screen
 }
 
@@ -255,22 +264,8 @@ static void build(void)
     lv_label_set_long_mode(s_hint, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_hint, 330);
 
-    lv_obj_t *home = lv_obj_create(s_scr);          // home button: back to the main screen
-    lv_obj_set_size(home, 56, 56);
-    lv_obj_set_style_radius(home, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(home, lv_color_hex(0x1F2B2B), 0);
-    lv_obj_set_style_bg_color(home, lv_color_hex(0x35504F), LV_STATE_PRESSED);
-    lv_obj_set_style_border_width(home, 0, 0);
-    lv_obj_set_style_pad_all(home, 0, 0);
-    lv_obj_remove_flag(home, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(home, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(home, LV_ALIGN_BOTTOM_MID, 0, -14);
-    lv_obj_t *hl = lv_label_create(home);
-    lv_label_set_text(hl, LV_SYMBOL_HOME);
-    lv_obj_set_style_text_font(hl, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(hl, lv_color_white(), 0);
-    lv_obj_center(hl);
-    lv_obj_add_event_cb(home, home_cb, LV_EVENT_CLICKED, NULL);
+    s_motion = ui_motion_create(s_scr, QC_COL);
+    ui_home_create(s_scr, 0x1F2B2B, 0x35504F, LV_SYMBOL_HOME, 17, home_cb);       // curved band on the bottom edge, in the ring gap
 
     s_timer = lv_timer_create(tick, 50, NULL);
     lv_timer_pause(s_timer);

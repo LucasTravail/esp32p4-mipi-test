@@ -1,6 +1,6 @@
 // ESP8684 firmware: Bluetooth LE bridge between a phone and the ESP32-P4 caliper.
 //
-// BLE (NimBLE peripheral), device name "Caliper":
+// BLE (NimBLE peripheral), device name "Linea mesure 150":
 //   Caliper service  7f3b0001-9c2e-4a52-8f1e-5b1c0a7d11e0
 //     Measure   7f3b0002-...  read + notify, 8 bytes little-endian: int32 position in 1/100 mm (since the last zero),
 //                             uint8 flags (bit0 = display in inches, bit1 = charging), uint8 battery %, uint16 sequence number
@@ -29,7 +29,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 #define PIN_LED   GPIO_NUM_18
-#define DEV_NAME  "Caliper"
+#define DEV_NAME  "Linea mesure 150"      // product name + range: keep in sync with PRODUCT_NAME / PRODUCT_RANGE_MM in the P4 board.h
 
 static volatile int s_ble_conn;                       // 1 while a central is connected
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
@@ -43,7 +43,9 @@ static volatile uint16_t s_seq;
 static volatile int s_meas_valid;
 
 // GATT handles / subscriptions
-static uint16_t s_meas_handle, s_bat_handle;
+static uint16_t s_meas_handle, s_bat_handle, s_cap_handle;
+static uint8_t s_cap_last[9];
+static uint8_t s_cap_len;
 static volatile int s_sub_meas, s_sub_bat;
 
 // 7f3b0001-9c2e-4a52-8f1e-5b1c0a7d11e0 (little-endian bytes)
@@ -51,6 +53,7 @@ static volatile int s_sub_meas, s_sub_bat;
 static const ble_uuid128_t UUID_SVC  = BLE_UUID128_INIT(UUID_BYTES(0x01));
 static const ble_uuid128_t UUID_MEAS = BLE_UUID128_INIT(UUID_BYTES(0x02));
 static const ble_uuid128_t UUID_CMD  = BLE_UUID128_INIT(UUID_BYTES(0x03));
+static const ble_uuid128_t UUID_CAP  = BLE_UUID128_INIT(UUID_BYTES(0x04));
 
 static void p4_send(const char *line)
 {
@@ -83,15 +86,30 @@ static int meas_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     return BLE_ATT_ERR_UNLIKELY;
 }
 
+static int cap_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        return os_mbuf_append(ctxt->om, s_cap_last, s_cap_len) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+// Command written by the phone (<= 20 bytes). Opcodes 1..3 (single byte): "$CMD <op>". Longer or >= 0x10: "$CMDX <hex bytes>" (protocol v2).
 static int cmd_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        uint8_t b[4] = { 0 };
+        uint8_t b[20] = { 0 };
         uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
         if (len > sizeof(b)) len = sizeof(b);
         if (len && os_mbuf_copydata(ctxt->om, 0, len, b) == 0) {
-            char line[24];
-            snprintf(line, sizeof(line), "$CMD %u\n", (unsigned)b[0]);
+            char line[64];
+            if (len == 1 && b[0] < 0x10) {
+                snprintf(line, sizeof(line), "$CMD %u\n", (unsigned)b[0]);
+            } else {
+                int n = snprintf(line, sizeof(line), "$CMDX ");
+                for (int i = 0; i < len; i++) n += snprintf(line + n, sizeof(line) - n, "%02X", b[i]);
+                snprintf(line + n, sizeof(line) - n, "\n");
+            }
             p4_send(line);
         }
         return 0;
@@ -115,6 +133,7 @@ static const struct ble_gatt_svc_def k_svcs[] = {
         .characteristics = (struct ble_gatt_chr_def[]) {
             { .uuid = &UUID_MEAS.u, .access_cb = meas_access, .val_handle = &s_meas_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
             { .uuid = &UUID_CMD.u, .access_cb = cmd_access, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP },
+            { .uuid = &UUID_CAP.u, .access_cb = cap_access, .val_handle = &s_cap_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
             { 0 },
         },
     },
@@ -224,6 +243,21 @@ static void p4_rx_task(void *arg)
                 if (s_sub_meas) { uint8_t b[8]; meas_pack(b); notify(s_meas_handle, b, sizeof(b)); }
                 if (s_sub_bat && s_bat != last_bat) { uint8_t v = s_bat; notify(s_bat_handle, &v, 1); }
                 last_bat = s_bat;
+            } else if (strncmp(line, "$CAP ", 5) == 0) {             // guided measurement: "$CAP <type> <mm100> <label>"
+                int type, val, pos = 0;
+                if (sscanf(line + 5, "%d %d %n", &type, &val, &pos) >= 2) {
+                    const char *lab = line + 5 + pos;
+                    int ll = (int)strlen(lab);
+                    if (ll > 3) ll = 3;
+                    uint8_t b[9];
+                    b[0] = (uint8_t)type;
+                    b[1] = (uint8_t)val; b[2] = (uint8_t)(val >> 8); b[3] = (uint8_t)(val >> 16); b[4] = (uint8_t)(val >> 24);
+                    b[5] = (uint8_t)ll;
+                    memcpy(b + 6, lab, ll);
+                    memcpy(s_cap_last, b, 6 + ll);
+                    s_cap_len = (uint8_t)(6 + ll);
+                    notify(s_cap_handle, b, 6 + ll);
+                }
             }
             n = 0;
         } else if (n < (int)sizeof(line) - 1) {
