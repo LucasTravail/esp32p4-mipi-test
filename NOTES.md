@@ -126,21 +126,32 @@ Its LED_ACT is GPIO18 (on the C2). 4 MB flash, MAC C0:5D:89:3F:70:8C, 40 MHz cry
   (c2.c; 0 holds the C2 in reset, no radio), `POWER_PINS` (c2.c; 0 = never touch GPIO17/18), `ENC_ENABLE`, `CALIPER_DEMO`, `BAT_SIM`.
 - `reset reason: N` is logged at boot (1 power-on, 4 panic, 5/6/7 watchdog, 9 brownout).
 
-## ESP8684 firmware (c2_blink/, ESP-IDF project, target esp32c2)
-Open Wi-Fi AP "Caliper-C2" (channel 6, no password) + web page http://192.168.4.1/ (Buzzer, Eteindre) + BLE "Caliper-C2" (NimBLE, connectable).
-UART0 to the P4 (C2 TX GPIO20 -> P4 GPIO19, C2 RX GPIO19 <- P4 GPIO20), console and logs off. Lines C2 -> P4: `$BUZZ`, `$OFF`, `$CONN`,
-`$DISC`, `$BLE init=.. sync=.. addr=.. adv=..` (status every 3 s; adv=0 means advertising started). P4 -> C2: `$IN ...` is no longer sent.
-Its LED (GPIO18): 2 Hz blink = AP up, steady with a client, off briefly on a web press.
-BLE advertising reported OK by the C2, but "Caliper-C2" was NOT seen from the phone/PC scanner when tested: unresolved.
-**Reflash the C2**: `powershell c2_blink\build.ps1` (merged image: bootloader+partition table+app, flashed at 0x0; do NOT flash
-build\c2_blink.bin alone, it is the app only) copies main/c2_blink.bin; then set `C2_PROBE 1`, build/flash the P4, wait for the log line
+## ESP8684 firmware (c2_blink/, ESP-IDF project, target esp32c2): Bluetooth LE bridge
+BLE only now (the Wi-Fi AP + web page version is in git history, before the commit "BLE service"). NimBLE peripheral "Caliper" with a custom GATT service
+(Measure notify/read, Command write) + the standard Battery service. Full protocol: **docs/BLE_PROTOCOL.md** (the phone app repo `caliper-app` uses it).
+UART0 to the P4 (C2 TX GPIO20 -> P4 GPIO19, C2 RX GPIO19 <- P4 GPIO20): P4 -> C2 `$M <mm100> <inch> <battery> <charging>` (c2_stream_task, c2.c),
+C2 -> P4 `$CMD <opcode>` (1 zero, 2 mm/inch, 3 beep), `$CONN`, `$DISC`, `$BLE init sync adv conn` (status every 3 s). LED GPIO18: 2 Hz = advertising, steady = connected.
+Verified from the PC with `bleak` (scan, connect, notifications, battery read, command write; P4 log shows `$CONN`, `$CMD 3`, `$DISC`). RSSI only -70..-78 dBm at desk distance: check the antenna (AE1, L3).
+Earlier "BLE invisible" problem: gone since Wi-Fi was removed from the C2 firmware (probable Wi-Fi/BLE coexistence issue, not proven).
+`tools/caliper_ble.html` = Web Bluetooth test page.
+**Reflash the C2**: `powershell c2_blinkuild.ps1` (merged image: bootloader+partition table+app, flashed at 0x0; do NOT flash
+build\c2_blink.bin alone, it is the app only) copies main/c2_blink.bin; then set `C2_PROBE 1` (main.c), build/flash the P4, wait for the log line
 "c2: flashed and verified", set `C2_PROBE 0`, build/flash the P4 again. LVGL is paused while flashing (`g_lvgl_pause`), otherwise the P4 panicked.
-After editing blink.c keep escapes like "\n" in C strings intact (a past tool mangled them into real newlines).
+After editing C strings keep escapes like "
+" intact (a past tool mangled them into real newlines).
 
-## UI state
-Caliper gauge (dark -> light gradient by position, round caps, filled over +/-150 mm), real battery icon, 4-way swipe to
-placeholder menus. Neon Pulse (ChatGPT-generated theme) was tried and abandoned. `UI_CALIPER` / `UI_MIRE`, `USE_LVGL` in main.c.
+## UI state (watch-style, all in main/)
+Home = caliper gauge (full grey ring now, `CALIPER_MAX_MM` 150, real AS5311 reading, `ENC_COUNTS_PER_MM` 468.58 calibrated, `ENC_DIR` -1, unit toggle mm/in).
+Swipe navigation (main.c `nav_*`, pre-rendered PSRAM images, TE-synced, spring): swipe LEFT = apps (curved snapping list, watch_ui.c), swipe RIGHT = widgets (clock,
+activity rings, decorative), swipe UP = control centre (Wi-Fi decorative, Sound mute, units, Zero), swipe DOWN = notifications (decorative). Inside a menu the way back is a longer,
+clearly straight swipe (40 px, 2:1). LVGL heap 128 KB (`CONFIG_LV_MEM_SIZE_KILOBYTES`), touch scroll limit 28 px / throw 35. Backgrounds: pre-dithered gradient images
+(`ui_bg_dithered`, a plain 16-bit gradient shows steps); the apps list and Qualite are plain black like the home screen.
+Apps (watch_ui.c `k_apps`): **Qualite** (app_qc.c, teal): 0 clean zero prompt (animated, reusable `ui_zero_prompt_*` in ui_zero.c), 1 reference piece, 2 exact value (slide the caliper, 1 mm = 0.01 mm),
+3 tolerance (same), 4 control ring (green band = in tolerance, marker glides, sounds); the main button is taken over via `g_main_button_hook` (c2.c), the round home button goes to the gauge
+(`nav_app_home`). Other apps (Musique, Photos, Meteo, Sante, Carte, Messages, Reglages) only play a note. New app = a screen in its own file + an `open` entry in `k_apps`.
+Neon Pulse (ChatGPT-generated theme) was tried and abandoned. `UI_CALIPER` / `UI_MIRE`, `USE_LVGL` in main.c.
 
 ## Next ideas
+Phone app (Flutter, repo `caliper-app`) with the guided measurement flow (docs/BLE_PROTOCOL.md "Planned"); on the caliper: the "measure request" screen + Capture characteristic;
 Test the AS5311 with a real magnetic ruler (direction, scale, noise); calibrate `BAT_CAL`; fix the power path and the charger indication
 (see above, new PCB); BLE visibility; decide what the web page should show (position, battery); real menus; 60 fps (frame write ~24 ms).

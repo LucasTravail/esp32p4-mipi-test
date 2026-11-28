@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "driver/ledc.h"
 #include "board.h"   // pin map (V06 / V07)
@@ -126,9 +127,12 @@ static void buzzer_init(void)
     ledc_channel_config(&c);
 }
 
+void (*volatile g_main_button_hook)(void);   // set by an app (app_qc.c) to receive the main button presses instead of "zero"
+volatile int g_sound_muted;   // 1 = the buzzer stays silent (control centre switch); timing is kept
+
 static void buzzer_tone(unsigned hz, unsigned ms)
 {
-    if (hz) {
+    if (hz && !g_sound_muted) {
         ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, hz);
         ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 512);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
@@ -149,14 +153,40 @@ static void buzzer_play(const note_t *m, int n)
 enum { C5 = 523, D5 = 587, E5 = 659, F5 = 698, G5 = 784 };
 
 // Ode to Joy (first phrase), played on each press of the web page button.
-static const note_t s_bye[] = { {G5,120},{E5,120},{C5,240} };   // BLE disconnect: short falling arpeggio
+__attribute__((unused)) static const note_t s_bye[] = { {G5,120},{E5,120},{C5,240} };   // BLE disconnect: short falling arpeggio
 // Themed tunes: power-on rises, power-off falls.
 static const note_t s_snd_on[]     = { {C5,90},{E5,90},{G5,90},{1047,260} };
 static const note_t s_snd_off[]    = { {1047,90},{G5,90},{E5,90},{C5,320} };
-static const note_t s_melody[] = {
+__attribute__((unused)) static const note_t s_melody[] = {
     {E5,250},{E5,250},{F5,250},{G5,250},{G5,250},{F5,250},{E5,250},{D5,250},
     {C5,250},{C5,250},{D5,250},{E5,250},{E5,375},{D5,125},{D5,500},
 };
+
+// Short UI sounds (taps in the watch screens): queued and played by a small task, so the LVGL task never waits for a beep.
+typedef struct { uint16_t hz, ms; } ui_beep_t;
+static QueueHandle_t s_beep_q;
+
+static void ui_beep_task(void *arg)
+{
+    ui_beep_t b;
+    for (;;) {
+        if (xQueueReceive(s_beep_q, &b, portMAX_DELAY) == pdTRUE) {
+            note_t n = { b.hz, b.ms };
+            buzzer_play(&n, 1);
+        }
+    }
+}
+
+void ui_beep(unsigned hz, unsigned ms)        // called from the LVGL task only (the queue is created on first use)
+{
+    if (!s_beep_q) {
+        s_beep_q = xQueueCreate(6, sizeof(ui_beep_t));
+        if (!s_beep_q) return;
+        xTaskCreate(ui_beep_task, "ui_beep", 3072, NULL, 2, NULL);
+    }
+    ui_beep_t b = { (uint16_t)hz, (uint16_t)ms };
+    xQueueSend(s_beep_q, &b, 0);
+}
 
 // Bring-up helper (main.c, BRINGUP 1): plays the rising "power on" tune on the buzzer.
 void buzzer_test(void)
@@ -166,9 +196,35 @@ void buzzer_test(void)
 }
 
 // Lines sent by the C2 firmware on its UART0 (115200): "$BUZZ" = a press on the web page button. Anything else (ROM boot log) is ignored.
+extern volatile int g_unit_inch;                   // main.c
+extern volatile int g_bat_pct, g_bat_charging;     // main.c: battery state, sent to the phone
+int encoder_mm100(void);                           // encoder.c
+
+static const note_t s_snd_conn[] = { {1175,60},{1568,110} };    // a phone connected over BLE: short rising chime
+static const note_t s_snd_disc[] = { {1568,60},{1175,110} };    // ... disconnected: falling chime
+static const note_t s_snd_cmd[]  = { {1568,50} };               // a command from the phone
+
+// Streams the position to the C2, which forwards it to the phone over BLE: "$M <mm100> <inch> <battery %> <charging>"
+// on every change and at least once a second.
+static void c2_stream_task(void *arg)
+{
+    int last = 0x7fffffff, last_unit = -1, idle = 0;
+    for (;;) {
+        int m = encoder_mm100(), u = g_unit_inch;
+        if (m != last || u != last_unit || ++idle >= 10) {
+            char b[48];
+            int n = snprintf(b, sizeof(b), "$M %d %d %d %d\n", m, u, g_bat_pct, g_bat_charging);
+            uart_write_bytes(C2_UART, b, n);
+            last = m; last_unit = u; idle = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 static void c2_link_task(void *arg)
 {
-    char line[32];
+    char line[48];
+    char last_ble[48] = "";
     int n = 0;
     uart_flush_input(C2_UART);
     for (;;) {
@@ -177,8 +233,15 @@ static void c2_link_task(void *arg)
         if (ch == '\n') {
             line[n] = 0;
             for (int i = 0; i < n; i++) if (line[i] < 32 || line[i] > 126) line[i] = '.';
-            if (n) cdc_log("c2 rx: %s", line);
-            if (strstr(line, "$OFF")) {
+            if (n && (strncmp(line, "$BLE", 4) != 0 || strcmp(line, last_ble) != 0)) cdc_log("c2 rx: %s", line);   // the 3 s status line only when it changes
+            if (strncmp(line, "$BLE", 4) == 0) { strncpy(last_ble, line, sizeof(last_ble) - 1); last_ble[sizeof(last_ble) - 1] = 0; }
+            if (strncmp(line, "$CMD", 4) == 0) {                        // a command written by the phone: 1 zero, 2 mm/inch, 3 beep
+                int op = atoi(line + 4);
+                if (op == 1) encoder_zero();
+                else if (op == 2) g_unit_inch = !g_unit_inch;
+                cdc_log("c2: BLE command %d", op);
+                buzzer_play(s_snd_cmd, sizeof(s_snd_cmd) / sizeof(s_snd_cmd[0]));
+            } else if (strstr(line, "$OFF")) {
                 cdc_log("c2: power off requested (PWR_OFF GPIO%d low)", PIN_PWR_OFF);
                 buzzer_play(s_snd_off, sizeof(s_snd_off) / sizeof(s_snd_off[0]));
                 if (POWER_PINS) {
@@ -189,12 +252,11 @@ static void c2_link_task(void *arg)
                 uart_flush_input(C2_UART);
             } else if (strstr(line, "$DISC")) {
                 cdc_log("c2: BLE disconnected");
-                buzzer_play(s_bye, sizeof(s_bye) / sizeof(s_bye[0]));
+                buzzer_play(s_snd_disc, sizeof(s_snd_disc) / sizeof(s_snd_disc[0]));
                 uart_flush_input(C2_UART);
-            } else if (strstr(line, "$CONN") || strstr(line, "$BUZZ")) {   // BLE connected, or web button
-                cdc_log("c2: %s", strstr(line, "$CONN") ? "BLE connected" : "buzzer");
-                buzzer_play(s_melody, sizeof(s_melody) / sizeof(s_melody[0]));
-                uart_flush_input(C2_UART);   // presses made while the melody plays are dropped
+            } else if (strstr(line, "$CONN")) {
+                cdc_log("c2: BLE connected");
+                buzzer_play(s_snd_conn, sizeof(s_snd_conn) / sizeof(s_snd_conn[0]));
             }
             n = 0;
         } else if (n < (int)sizeof(line) - 1) {
@@ -222,8 +284,14 @@ static void c2_inputs_task(void *arg)
         int p = POWER_PINS ? gpio_get_level(PIN_PWR_ON) == 1 : 0;    // 1 = pressed
         if (m == raw_m && m != prev_m) {
             if (prev_m >= 0) cdc_log("inputs: main switch (GPIO0) %s", m ? "pressed" : "released");
-            if (prev_m >= 0 && m) encoder_zero();   // main switch press: zero the measurement
-            if (prev_m >= 0 && m) buzzer_play(s_snd_main, sizeof(s_snd_main) / sizeof(s_snd_main[0]));
+            if (prev_m >= 0 && m) {
+                void (*hook)(void) = g_main_button_hook;      // an open app (Qualite) takes the button over
+                if (hook) hook();
+                else {
+                    encoder_zero();                           // main switch press: zero the measurement
+                    buzzer_play(s_snd_main, sizeof(s_snd_main) / sizeof(s_snd_main[0]));
+                }
+            }
             prev_m = m;
         }
         if (p == raw_p && p != prev_p) {
@@ -322,6 +390,7 @@ void c2_run(void)
     if (C2_ENABLE) {
         gpio_set_level(PIN_C2_EN, 1);
         xTaskCreate(c2_link_task, "c2_link", 3072, NULL, 3, NULL);
+        xTaskCreate(c2_stream_task, "c2_stream", 3072, NULL, 3, NULL);
     }   // else: EN stays low, the C2 is held in reset
     xTaskCreate(c2_inputs_task, "c2_inputs", 3072, NULL, 3, NULL);
 }

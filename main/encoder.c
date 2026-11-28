@@ -1,6 +1,7 @@
 ﻿// AS5311 magnetic linear encoder, incremental (A/B quadrature) output, decoded by the PCNT peripheral (x4, hardware, no CPU load).
 // Pole pair length 2 mm, 1024 A/B periods per pole pair -> 4096 edges per 2 mm = 2048 counts per mm (0.488 um per count).
 // The Index pulse is not used. On V06 the pins were GPIO37/38 = UART0's default pins: the console is disabled in sdkconfig.defaults.
+#include <math.h>
 #include <stdint.h>
 #include "board.h"   // pin map (V06 / V07)
 #include "driver/gpio.h"
@@ -10,11 +11,16 @@
 
 void cdc_log(const char *fmt, ...);
 
-#define ENC_COUNTS_PER_MM  2048     // 4096 edges per 2 mm pole pair
+#define ENC_COUNTS_PER_MM  468.58   // calibrated on the V07 caliper: 100 mm real read 22.88 mm at the theoretical 2048 counts/mm (= 46858 counts) -> 2048 * 22.88 / 100.
+                                    // Theory would be 2048 (4096 edges per 2 mm pole pair): the ruler/sensor pitch is not 2 mm. Re-check at other lengths (linearity).
+#define ENC_LOG            1        // log the raw counts since the last zero (4 lines/s at most, only while it changes): used for calibration
 #define ENC_ENABLE         1        // 0 = firmware never touches the sensor pins (A/B test of the display glitches)
 #define ENC_DIR            -1       // -1 on the V07 caliper: opening it must give a positive value (it gave negative with +1); flip if mounted the other way
 
 static pcnt_unit_handle_t s_unit;
+#if ENC_LOG
+static void encoder_log_task(void *arg);
+#endif
 static volatile int s_zero;
 
 void encoder_init(void)
@@ -42,7 +48,10 @@ void encoder_init(void)
     pcnt_unit_enable(s_unit);
     pcnt_unit_clear_count(s_unit);
     pcnt_unit_start(s_unit);
-    cdc_log("encoder: AS5311 on A=GPIO%d B=GPIO%d, %d counts/mm", PIN_ENC_A, PIN_ENC_B, ENC_COUNTS_PER_MM);
+    cdc_log("encoder: AS5311 on A=GPIO%d B=GPIO%d, %.3f counts/mm", PIN_ENC_A, PIN_ENC_B, ENC_COUNTS_PER_MM);
+#if ENC_LOG
+    xTaskCreate(encoder_log_task, "enc_log", 3072, NULL, 1, NULL);
+#endif
 }
 
 static int encoder_counts(void)
@@ -55,9 +64,23 @@ static int encoder_counts(void)
 // Position since the last zero, in 1/100 mm.
 int encoder_mm100(void)
 {
-    int64_t d = (int64_t)(encoder_counts() - s_zero) * ENC_DIR * 100;
-    return (int)(d >= 0 ? (d + ENC_COUNTS_PER_MM / 2) / ENC_COUNTS_PER_MM : -((-d + ENC_COUNTS_PER_MM / 2) / ENC_COUNTS_PER_MM));
+    return (int)lround((double)(encoder_counts() - s_zero) * ENC_DIR * 100.0 / ENC_COUNTS_PER_MM);
 }
+
+#if ENC_LOG
+static void encoder_log_task(void *arg)
+{
+    int last = 0x7fffffff;
+    for (;;) {
+        int rel = (encoder_counts() - s_zero) * ENC_DIR;       // counts since the last zero, positive when opening
+        if (rel != last && (rel - last > 2 || last - rel > 2 || last == 0x7fffffff)) {
+            cdc_log("encoder: %d counts since zero = %.3f mm at %.3f counts/mm", rel, (double)rel / ENC_COUNTS_PER_MM, ENC_COUNTS_PER_MM);
+            last = rel;
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+}
+#endif
 
 void encoder_zero(void)
 {

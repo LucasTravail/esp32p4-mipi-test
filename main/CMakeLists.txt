@@ -15,7 +15,7 @@ foreach(h ${UI_HDRS})
 endforeach()
 list(REMOVE_DUPLICATES UI_INCLUDE_DIRS)
 
-idf_component_register(SRCS "main.c" "c2.c" "encoder.c" ${UI_SRCS}
+idf_component_register(SRCS "ui_zero.c" "app_qc.c" "main.c" "c2.c" "encoder.c" "watch_ui.c" "app_qc.c" "ui_zero.c" ${UI_SRCS}
                        INCLUDE_DIRS "." ${UI_INCLUDE_DIRS}
                        EMBED_FILES "clip.bin" "value_font.ttf" "c2_blink.bin" REQUIRES esp_lcd esp_mm esp_driver_gpio esp_driver_i2c soc esp_system esp_timer esp_driver_uart esp_driver_ledc esp_driver_pcnt esp_hw_support esp_adc espressif__esp-serial-flasher lvgl__lvgl)
 

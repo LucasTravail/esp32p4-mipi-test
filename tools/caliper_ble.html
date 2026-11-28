@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Caliper BLE</title>
+<!-- Test page for the Caliper Bluetooth LE service (Web Bluetooth: Chrome / Edge on desktop or Android, not Safari).
+     Open it from a file or from localhost/https. Protocol: see c2_blink/main/blink.c.
+       service 7f3b0001-9c2e-4a52-8f1e-5b1c0a7d11e0
+       Measure 7f3b0002-... notify/read: int32 1/100 mm, uint8 flags (bit0 inch, bit1 charging), uint8 battery %, uint16 seq
+       Command 7f3b0003-... write: 1 zero, 2 toggle mm/inch, 3 beep -->
+<style>
+  body{font-family:system-ui,sans-serif;background:#000;color:#eee;text-align:center;margin:0;padding:24px}
+  h1{font-weight:500;color:#00c7be}
+  #val{font-size:72px;font-variant-numeric:tabular-nums;margin:18px 0 4px}
+  #sub{color:#8a8fa3;margin-bottom:22px}
+  button{font-size:18px;padding:12px 22px;margin:6px;border:0;border-radius:12px;background:#1f2333;color:#fff}
+  button:active{background:#343a55}
+  button.main{background:#00c7be;color:#001}
+  #log{margin-top:20px;color:#8a8fa3;font-size:13px;white-space:pre-line}
+</style>
+</head>
+<body>
+<h1>Caliper</h1>
+<div id="val">--.--</div>
+<div id="sub">non connecte</div>
+<button class="main" id="connect">Connecter</button><br>
+<button id="zero" disabled>Zero</button>
+<button id="unit" disabled>mm / pouces</button>
+<button id="beep" disabled>Bip</button>
+<div id="log"></div>
+<script>
+const SVC = '7f3b0001-9c2e-4a52-8f1e-5b1c0a7d11e0';
+const MEAS = '7f3b0002-9c2e-4a52-8f1e-5b1c0a7d11e0';
+const CMD = '7f3b0003-9c2e-4a52-8f1e-5b1c0a7d11e0';
+const $ = id => document.getElementById(id);
+let cmdChar = null, dev = null;
+
+function log(t) { $('log').textContent = t + '\n' + $('log').textContent.split('\n').slice(0, 6).join('\n'); }
+
+function show(dv) {
+  const mm100 = dv.getInt32(0, true), flags = dv.getUint8(4), bat = dv.getUint8(5);
+  const inch = flags & 1, chg = flags & 2;
+  const v = inch ? mm100 / 2540 : mm100 / 100;
+  $('val').textContent = v.toFixed(inch ? 3 : 2);
+  $('sub').textContent = (inch ? 'pouces' : 'mm') + '  |  batterie ' + bat + ' %' + (chg ? ' (charge)' : '');
+}
+
+async function send(op) { if (cmdChar) await cmdChar.writeValueWithoutResponse(new Uint8Array([op])); }
+
+$('connect').onclick = async () => {
+  try {
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }], optionalServices: [SVC, 'battery_service'] });
+    dev.addEventListener('gattserverdisconnected', () => {
+      $('sub').textContent = 'deconnecte'; ['zero', 'unit', 'beep'].forEach(i => $(i).disabled = true); cmdChar = null; log('deconnecte');
+    });
+    const srv = await dev.gatt.connect();
+    const svc = await srv.getPrimaryService(SVC);
+    const meas = await svc.getCharacteristic(MEAS);
+    cmdChar = await svc.getCharacteristic(CMD);
+    meas.addEventListener('characteristicvaluechanged', e => show(e.target.value));
+    await meas.startNotifications();
+    show(await meas.readValue());
+    ['zero', 'unit', 'beep'].forEach(i => $(i).disabled = false);
+    log('connecte a ' + (dev.name || 'Caliper'));
+  } catch (e) { log('erreur: ' + e); }
+};
+$('zero').onclick = () => send(1);
+$('unit').onclick = () => send(2);
+$('beep').onclick = () => send(3);
+</script>
+</body>
+</html>

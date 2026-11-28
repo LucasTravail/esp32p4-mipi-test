@@ -1,18 +1,23 @@
-// ESP8684 firmware: open Wi-Fi access point (no password) "Caliper-C2" + web page at http://192.168.4.1/ + activity LED (GPIO18).
-// Each press on the web button sends the line "$BUZZ" on UART0 (GPIO20 -> P4 GPIO19); the P4 then sounds its buzzer (main/c2.c).
-// Bluetooth LE: advertises as "Caliper-C2" (connectable, no services of our own); a BLE connect sends "$CONN" and a disconnect "$DISC"
-// on the same UART (the P4 plays a tune on each). Any generic BLE scanner app (nRF Connect, LightBlue) can connect.
-// LED: 2 Hz blink = access point up, steady while at least one station is associated. Console/logs are off: UART0 is the P4 link.
-// Flashed from the ESP32-P4 (see ../main/c2.c); built with c2_blink/build.ps1 -> main/c2_blink.bin (merged image at 0x0).
+// ESP8684 firmware: Bluetooth LE bridge between a phone and the ESP32-P4 caliper.
+//
+// BLE (NimBLE peripheral), device name "Caliper":
+//   Caliper service  7f3b0001-9c2e-4a52-8f1e-5b1c0a7d11e0
+//     Measure   7f3b0002-...  read + notify, 8 bytes little-endian: int32 position in 1/100 mm (since the last zero),
+//                             uint8 flags (bit0 = display in inches, bit1 = charging), uint8 battery %, uint16 sequence number
+//     Command   7f3b0003-...  write (with or without response): byte0 = opcode 1 zero, 2 toggle mm/inch, 3 beep
+//   Battery service 0x180F, level 0x2A19: read + notify
+// UART0 link to the P4 (C2 TX GPIO20 -> P4 GPIO19, C2 RX GPIO19 <- P4 GPIO20, 115200), text lines:
+//   P4 -> C2   "$M <mm100> <inch> <battery %> <charging>"      latest measurement (the C2 forwards it as a Measure notification)
+//   C2 -> P4   "$CMD <opcode>", "$CONN", "$DISC", "$BLE ..." (status every 3 s, for the P4 log)
+// LED (GPIO18): 2 Hz blink = advertising, steady while a phone is connected. Console and logs are off: UART0 is the P4 link.
+// The previous Wi-Fi access point + web page version is in git history. Flashed from the ESP32-P4 (see ../main/c2.c); built with
+// c2_blink/build.ps1 -> main/c2_blink.bin (merged image at 0x0).
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_system.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
-#include "esp_event.h"
-#include "esp_http_server.h"
-#include "esp_netif.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -24,123 +29,125 @@
 #include "services/gatt/ble_svc_gatt.h"
 
 #define PIN_LED   GPIO_NUM_18
-#define AP_SSID   "Caliper-C2"
-#define AP_CHAN   6
-#define C2_BLE    0   // 0 = Bluetooth off (Wi-Fi only); the BLE code is kept below for later
+#define DEV_NAME  "Caliper"
 
-static volatile int s_clients;
-static volatile int s_press;
-static volatile int s_ble_conn;     // 1 while a BLE central is connected: the LED stays steady
-
-static const char PAGE[] =
-    "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-    "<title>Caliper</title><style>body{font-family:sans-serif;text-align:center;background:#111;color:#eee;margin-top:15vh}"
-    "button{font-size:2em;padding:.8em 1.6em;border:0;border-radius:.6em;background:#2a8;color:#fff;touch-action:manipulation}"
-    "button:active{background:#186}.l{display:inline-block;width:1.3em;height:1.3em;border-radius:50%;background:#444;vertical-align:middle;margin:0 .5em}"
-    ".on{background:#3d3;box-shadow:0 0 .6em #3d3}</style></head><body><h1>Caliper</h1>"
-    "<button onclick=\"fetch('/buzz',{method:'POST'}).then(()=>{n.textContent=++c})\">Buzzer</button>"
-    "<p>Appuis : <span id=n>0</span></p>"
-    "<p><button style='background:#b33;font-size:1.3em' onclick=\"if(confirm('Eteindre la carte ?'))fetch('/off',{method:'POST'})\">Eteindre</button></p>"
-    "<h3>Entrees</h3>"
-    "<p>Main switch (GPIO0)<span id=m class=l></span><small id=mv>?</small></p>"
-    "<p>Power on (GPIO18)<span id=p class=l></span><small id=pv>?</small></p>"
-    "<script>var c=0,n=document.getElementById('n');"
-    "function lamp(i,v){document.getElementById(i).className='l'+(v==0?' on':'');"
-    "document.getElementById(i+'v').textContent=v<0?'?':(v==0?'appuye (niveau 0)':'relache (niveau 1)')}"
-    "setInterval(function(){fetch('/state').then(function(r){return r.json()}).then(function(s){lamp('m',s.m);lamp('p',s.p)})"
-    ".catch(function(){lamp('m',-1);lamp('p',-1)})},250)</script></body></html>";
-
-static volatile int s_in_main = -1, s_in_pwr = -1;   // levels of the P4 inputs GPIO0 / GPIO18 as reported by the P4 (-1 = unknown)
-
-static esp_err_t state_get(httpd_req_t *r)
-{
-    char b[48];
-    int n = snprintf(b, sizeof(b), "{\"m\":%d,\"p\":%d}", s_in_main, s_in_pwr);
-    httpd_resp_set_type(r, "application/json");
-    return httpd_resp_send(r, b, n);
-}
-
-// Lines from the P4: "$IN m=<level> p=<level>" (levels of GPIO0 and GPIO18, 0 = pressed).
-static void p4_rx_task(void *arg)
-{
-    char line[40];
-    int n = 0;
-    for (;;) {
-        uint8_t ch;
-        if (uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(200)) != 1) continue;
-        if (ch == '\n') {
-            line[n] = 0;
-            int m, p;
-            if (sscanf(line, "$IN m=%d p=%d", &m, &p) == 2) { s_in_main = m; s_in_pwr = p; }
-            n = 0;
-        } else if (n < (int)sizeof(line) - 1) {
-            line[n++] = (char)ch;
-        }
-    }
-}
-
-static esp_err_t page_get(httpd_req_t *r)
-{
-    httpd_resp_set_type(r, "text/html");
-    return httpd_resp_send(r, PAGE, HTTPD_RESP_USE_STRLEN);
-}
-
-static esp_err_t buzz_post(httpd_req_t *r)
-{
-    uart_write_bytes(UART_NUM_0, "$BUZZ\n", 6);
-    s_press = 4;                                // LED feedback: off for 4 x 50 ms
-    return httpd_resp_send(r, "ok", 2);
-}
-
-static esp_err_t off_post(httpd_req_t *r)
-{
-    uart_write_bytes(UART_NUM_0, "$OFF\n", 5);   // the P4 pulses its PWR_OFF pin
-    return httpd_resp_send(r, "ok", 2);
-}
-
-static esp_err_t no_content(httpd_req_t *r)     // favicon etc.
-{
-    return httpd_resp_send(r, NULL, 0);
-}
-
-static void web_start(void)
-{
-    uart_config_t uc = { .baud_rate = 115200, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
-                         .stop_bits = UART_STOP_BITS_1, .source_clk = UART_SCLK_DEFAULT };
-    uart_driver_install(UART_NUM_0, 256, 0, 0, NULL, 0);
-    uart_param_config(UART_NUM_0, &uc);
-    uart_set_pin(UART_NUM_0, GPIO_NUM_20, GPIO_NUM_19, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);   // TXD0 -> P4 GPIO19, RXD0 <- P4 GPIO20
-    httpd_handle_t h = NULL;
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    if (httpd_start(&h, &cfg) != ESP_OK) return;
-    httpd_uri_t u_page = { .uri = "/", .method = HTTP_GET, .handler = page_get };
-    httpd_uri_t u_buzz = { .uri = "/buzz", .method = HTTP_POST, .handler = buzz_post };
-    httpd_uri_t u_off = { .uri = "/off", .method = HTTP_POST, .handler = off_post };
-    httpd_register_uri_handler(h, &u_off);
-    httpd_uri_t u_state = { .uri = "/state", .method = HTTP_GET, .handler = state_get };
-    httpd_register_uri_handler(h, &u_state);
-    xTaskCreate(p4_rx_task, "p4_rx", 3072, NULL, 4, NULL);
-    httpd_uri_t u_ico = { .uri = "/favicon.ico", .method = HTTP_GET, .handler = no_content };
-    httpd_register_uri_handler(h, &u_page);
-    httpd_register_uri_handler(h, &u_buzz);
-    httpd_register_uri_handler(h, &u_ico);
-}
-
-static void ble_advertise(void);
+static volatile int s_ble_conn;                       // 1 while a central is connected
+static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static int s_ble_init = -99, s_ble_sync, s_ble_adv = -99, s_ble_addr = -99;
 static uint8_t s_own_addr_type;
+
+// latest values from the P4
+static volatile int32_t s_mm100;
+static volatile uint8_t s_inch, s_bat = 100, s_chg;
+static volatile uint16_t s_seq;
+static volatile int s_meas_valid;
+
+// GATT handles / subscriptions
+static uint16_t s_meas_handle, s_bat_handle;
+static volatile int s_sub_meas, s_sub_bat;
+
+// 7f3b0001-9c2e-4a52-8f1e-5b1c0a7d11e0 (little-endian bytes)
+#define UUID_BYTES(n) 0xe0, 0x11, 0x7d, 0x0a, 0x1c, 0x5b, 0x1e, 0x8f, 0x52, 0x4a, 0x2e, 0x9c, (n), 0x00, 0x3b, 0x7f
+static const ble_uuid128_t UUID_SVC  = BLE_UUID128_INIT(UUID_BYTES(0x01));
+static const ble_uuid128_t UUID_MEAS = BLE_UUID128_INIT(UUID_BYTES(0x02));
+static const ble_uuid128_t UUID_CMD  = BLE_UUID128_INIT(UUID_BYTES(0x03));
+
+static void p4_send(const char *line)
+{
+    uart_write_bytes(UART_NUM_0, line, strlen(line));
+}
+
+static void meas_pack(uint8_t *b)
+{
+    int32_t v = s_mm100;
+    b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24);
+    b[4] = (uint8_t)((s_inch ? 1 : 0) | (s_chg ? 2 : 0));
+    b[5] = s_bat;
+    b[6] = (uint8_t)s_seq; b[7] = (uint8_t)(s_seq >> 8);
+}
+
+static void notify(uint16_t handle, const void *data, int len)
+{
+    if (s_conn == BLE_HS_CONN_HANDLE_NONE) return;
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
+    if (om) ble_gatts_notify_custom(s_conn, handle, om);
+}
+
+static int meas_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        uint8_t b[8];
+        meas_pack(b);
+        return os_mbuf_append(ctxt->om, b, sizeof(b)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static int cmd_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        uint8_t b[4] = { 0 };
+        uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+        if (len > sizeof(b)) len = sizeof(b);
+        if (len && os_mbuf_copydata(ctxt->om, 0, len, b) == 0) {
+            char line[24];
+            snprintf(line, sizeof(line), "$CMD %u\n", (unsigned)b[0]);
+            p4_send(line);
+        }
+        return 0;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static int bat_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        uint8_t v = s_bat;
+        return os_mbuf_append(ctxt->om, &v, 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static const struct ble_gatt_svc_def k_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &UUID_SVC.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            { .uuid = &UUID_MEAS.u, .access_cb = meas_access, .val_handle = &s_meas_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
+            { .uuid = &UUID_CMD.u, .access_cb = cmd_access, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP },
+            { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x180F),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            { .uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = bat_access, .val_handle = &s_bat_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
+            { 0 },
+        },
+    },
+    { 0 },
+};
+
+static void ble_advertise(void);
 
 static int ble_gap_cb(struct ble_gap_event *ev, void *arg)
 {
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (ev->connect.status == 0) { s_ble_conn = 1; uart_write_bytes(UART_NUM_0, "$CONN\n", 6); }
+        if (ev->connect.status == 0) { s_conn = ev->connect.conn_handle; s_ble_conn = 1; p4_send("$CONN\n"); }
         else ble_advertise();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
+        s_conn = BLE_HS_CONN_HANDLE_NONE;
         s_ble_conn = 0;
-        uart_write_bytes(UART_NUM_0, "$DISC\n", 6);
+        s_sub_meas = s_sub_bat = 0;
+        p4_send("$DISC\n");
         ble_advertise();
+        break;
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        if (ev->subscribe.attr_handle == s_meas_handle) s_sub_meas = ev->subscribe.cur_notify;
+        if (ev->subscribe.attr_handle == s_bat_handle) s_sub_bat = ev->subscribe.cur_notify;
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
         ble_advertise();
@@ -151,18 +158,22 @@ static int ble_gap_cb(struct ble_gap_event *ev, void *arg)
 
 static void ble_advertise(void)
 {
-    const char *name = ble_svc_gap_device_name();
     struct ble_hs_adv_fields f = { 0 };
     f.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    f.name = (const uint8_t *)name;
-    f.name_len = strlen(name);
+    f.name = (const uint8_t *)DEV_NAME;
+    f.name_len = strlen(DEV_NAME);
     f.name_is_complete = 1;
     ble_gap_adv_set_fields(&f);
+    struct ble_hs_adv_fields rsp = { 0 };                       // scan response: the Caliper service UUID, so apps can filter on it
+    rsp.uuids128 = (ble_uuid128_t *)&UUID_SVC;
+    rsp.num_uuids128 = 1;
+    rsp.uuids128_is_complete = 1;
+    ble_gap_adv_rsp_set_fields(&rsp);
     struct ble_gap_adv_params p = { 0 };
     p.conn_mode = BLE_GAP_CONN_MODE_UND;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    p.itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN;      // 30 ms: quick to discover
-    p.itvl_max = BLE_GAP_ADV_FAST_INTERVAL1_MAX;      // 60 ms
+    p.itvl_min = BLE_GAP_ADV_FAST_INTERVAL1_MIN;               // 30 ms: quick to discover
+    p.itvl_max = BLE_GAP_ADV_FAST_INTERVAL1_MAX;               // 60 ms
     s_ble_adv = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &p, ble_gap_cb, NULL);
 }
 
@@ -187,39 +198,48 @@ static void ble_start(void)
     ble_hs_cfg.sync_cb = ble_on_sync;
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    ble_svc_gap_device_name_set("Caliper-C2");
+    ble_gatts_count_cfg(k_svcs);
+    ble_gatts_add_svcs(k_svcs);
+    ble_svc_gap_device_name_set(DEV_NAME);
     nimble_port_freertos_init(ble_host_task);
 }
 
-static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *data)
+// ---- P4 link: lines "$M <mm100> <inch> <battery %> <charging>" ----
+static void p4_rx_task(void *arg)
 {
-    if (id == WIFI_EVENT_AP_STACONNECTED) s_clients++;
-    else if (id == WIFI_EVENT_AP_STADISCONNECTED && s_clients > 0) s_clients--;
+    char line[64];
+    int n = 0;
+    uint8_t last_bat = 255;
+    for (;;) {
+        uint8_t ch;
+        if (uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(200)) != 1) continue;
+        if (ch == '\n') {
+            line[n] = 0;
+            int mm, inch, bat, chg;
+            if (sscanf(line, "$M %d %d %d %d", &mm, &inch, &bat, &chg) == 4) {
+                s_mm100 = mm; s_inch = (uint8_t)inch; s_chg = (uint8_t)chg;
+                s_bat = (uint8_t)(bat < 0 ? 0 : bat > 100 ? 100 : bat);
+                s_seq++;
+                s_meas_valid = 1;
+                if (s_sub_meas) { uint8_t b[8]; meas_pack(b); notify(s_meas_handle, b, sizeof(b)); }
+                if (s_sub_bat && s_bat != last_bat) { uint8_t v = s_bat; notify(s_bat_handle, &v, 1); }
+                last_bat = s_bat;
+            }
+            n = 0;
+        } else if (n < (int)sizeof(line) - 1) {
+            line[n++] = (char)ch;
+        }
+    }
 }
 
-static void wifi_ap_start(void)
+static void p4_link_start(void)
 {
-    esp_err_t e = nvs_flash_init();
-    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        nvs_flash_erase();
-        nvs_flash_init();
-    }
-    esp_netif_init();
-    esp_event_loop_create_default();
-    esp_netif_create_default_wifi_ap();     // DHCP server on 192.168.4.1
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_wifi_init(&cfg);
-    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_cb, NULL);
-
-    wifi_config_t ap = { 0 };
-    strcpy((char *)ap.ap.ssid, AP_SSID);
-    ap.ap.ssid_len = strlen(AP_SSID);
-    ap.ap.channel = AP_CHAN;
-    ap.ap.authmode = WIFI_AUTH_OPEN;        // no password for now
-    ap.ap.max_connection = 4;
-    esp_wifi_set_mode(WIFI_MODE_AP);
-    esp_wifi_set_config(WIFI_IF_AP, &ap);
-    esp_wifi_start();
+    uart_config_t uc = { .baud_rate = 115200, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
+                         .stop_bits = UART_STOP_BITS_1, .source_clk = UART_SCLK_DEFAULT };
+    uart_driver_install(UART_NUM_0, 512, 512, 0, NULL, 0);
+    uart_param_config(UART_NUM_0, &uc);
+    uart_set_pin(UART_NUM_0, GPIO_NUM_20, GPIO_NUM_19, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);   // TXD0 -> P4 GPIO19, RXD0 <- P4 GPIO20
+    xTaskCreate(p4_rx_task, "p4_rx", 4096, NULL, 4, NULL);
 }
 
 void app_main(void)
@@ -227,19 +247,20 @@ void app_main(void)
     gpio_config_t o = { .pin_bit_mask = 1ULL << PIN_LED, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&o);
     gpio_set_level(PIN_LED, 1);
-    wifi_ap_start();
-    web_start();
-    if (C2_BLE) ble_start();
-    for (int tick = 0;; tick++) {               // 50 ms ticks
-        if (tick % 60 == 0) {                   // every 3 s: BLE status for the P4 log (the C2 has no console)
-            char st[80];
-            int n = snprintf(st, sizeof(st), "$BLE init=%d sync=%d addr=%d adv=%d type=%d heap=%u\n", s_ble_init, s_ble_sync,
-                             s_ble_addr, s_ble_adv, s_own_addr_type, (unsigned)esp_get_free_heap_size());
-            uart_write_bytes(UART_NUM_0, st, n);
+    esp_err_t e = nvs_flash_init();                               // the BLE controller keeps its calibration data in NVS
+    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    p4_link_start();
+    ble_start();
+    for (int tick = 0;; tick++) {                                 // 50 ms ticks
+        if (tick % 60 == 0) {                                     // every 3 s: BLE status for the P4 log (the C2 has no console)
+            char st[64];
+            snprintf(st, sizeof(st), "$BLE init=%d sync=%d adv=%d conn=%d\n", s_ble_init, s_ble_sync, s_ble_adv, s_ble_conn);
+            p4_send(st);
         }
-        int led = (s_clients || s_ble_conn) ? 1 : (tick / 5) & 1;   // blink = running, steady = Wi-Fi client or BLE connected
-        if (s_press > 0) { s_press--; led = 0; }    // a button press on the web page blanks the LED briefly
-        gpio_set_level(PIN_LED, led);
+        gpio_set_level(PIN_LED, s_ble_conn ? 1 : (tick / 5) & 1);   // blink = advertising, steady = connected
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }

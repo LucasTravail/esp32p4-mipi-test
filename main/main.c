@@ -947,7 +947,7 @@ static void caliper_draw_cb(lv_event_t *e)
     d.width = CAL_WIDTH;
     d.color = lv_color_hex(0x262626);                 // grey track
     d.start_angle = 0;
-    d.end_angle = 359;
+    d.end_angle = 360;                                // start + 360 = a full circle (359 left a 1 degree black gap at 3 o'clock)
     lv_draw_arc(layer, &d);
 
     int fs = s_cal_neg ? 360 - s_cal_fill : 0, fe = s_cal_neg ? 360 : s_cal_fill;
@@ -998,9 +998,9 @@ static void caliper_set_mm100(int v)       // v in 1/100 mm, -15000..15000
         int on = s_cal_neg, of = s_cal_fill;
         s_cal_neg = neg;
         s_cal_fill = fill;
-        if (on != neg || of == 0 || fill == 0) {                  // direction / start cap changed: whole filled span
-            caliper_inv(0, of > fill ? of : fill);
-            if (on != neg) caliper_inv(0, fill);
+        if (on != neg || of == 0 || fill == 0) {                  // direction / start cap changed: redraw the whole old AND new span
+            caliper_inv(on ? 360 - of : 0, on ? 360 : of);        // old span: a negative (red) arc lies counter-clockwise from the top (360 - of .. 360)
+            caliper_inv(neg ? 360 - fill : 0, neg ? 360 : fill);  // new span; invalidating only 0..of left red behind when returning to zero
         } else {                                                  // only the part between the old and new tip
             int lo = of < fill ? of : fill, hi = of < fill ? fill : of;
             caliper_inv(neg ? 360 - hi : lo, neg ? 360 - lo : hi);
@@ -1120,6 +1120,7 @@ static void bat_sim_cb(lv_timer_t *t)
     i = (i + 1) % (int)(sizeof(pct) / sizeof(pct[0]));
 }
 
+volatile int g_bat_pct = 100, g_bat_charging;   // read by c2.c to tell the phone
 static int s_bat_pct = 100;         // last battery percentage from the voltage
 static int s_charging;              // 1 while the charger STAT pin says "charging" (filtered)
 
@@ -1134,6 +1135,7 @@ static void chrg_timer_cb(lv_timer_t *t)
     int charging = __builtin_popcount(hist) >= 3;
     if (charging != s_charging) {
         s_charging = charging;
+        g_bat_charging = charging;
         cdc_log("battery: charger STAT %s -> %s", charging ? "low" : "high", charging ? "charging" : "not charging");
 #if !BAT_SIM
         bat_apply(s_bat_pct, s_charging);
@@ -1150,6 +1152,7 @@ static void bat_timer_cb(lv_timer_t *t)
     s_bat_v = s_bat_v < 1.0f ? v : s_bat_v * 0.8f + v * 0.2f;
     int pct = bat_percent(s_bat_v);
     s_bat_pct = pct;
+    g_bat_pct = pct;
     static int last_log;
     if (++last_log >= 5) { last_log = 0; cdc_log("battery: %.2f V -> %d %%%s", s_bat_v, pct, s_charging ? " (charging)" : ""); }
 #if !BAT_SIM
@@ -1249,11 +1252,18 @@ enum { D_LEFT, D_RIGHT, D_UP, D_DOWN };       // swipe direction; menu d is reac
 static uint16_t *s_menu_img[4], *s_home_img;
 static lv_obj_t *s_home_scr, *s_menu_scr[4];
 static int s_cur = -1;                         // -1 = home, 0..3 = menu d
+static bool s_app_active;                      // an app screen (app_qc.c) is loaded on top of menu s_cur: swipes are ignored
 static bool s_te_ok;
 static uint16_t s_row[LCD_H] __attribute__((aligned(4)));
 static int g_nav_frames, g_nav_us;
 
-static lv_obj_t *nav_menu_create(const char *title, const char *arrow, uint32_t col)
+// Plain coloured placeholder menu (no longer used: the side screens are in watch_ui.c).
+lv_obj_t *watch_screen_apps(void);       // watch_ui.c: swipe left
+lv_obj_t *watch_screen_control(void);    // swipe up
+lv_obj_t *watch_screen_notifs(void);     // swipe down
+lv_obj_t *watch_screen_widgets(void);    // swipe right
+
+__attribute__((unused)) static lv_obj_t *nav_menu_create(const char *title, const char *arrow, uint32_t col)
 {
     lv_obj_t *scr = lv_obj_create(NULL);
     lv_obj_set_style_bg_color(scr, lv_color_hex(col), 0);
@@ -1397,13 +1407,16 @@ static void nav_poll(void)
     touch_poll();
     if (s_tpress && !was) { x0 = s_tx; y0 = s_ty; }
     was = s_tpress;
-    if (!s_tpress || !s_shadow) return;
+    if (s_app_active || !s_tpress || !s_shadow) return;
     int dx = s_tx - x0, dy = s_ty - y0, dir;
-    if (LV_ABS(dx) >= LV_ABS(dy) && LV_ABS(dx) > NAV_START_PX) dir = dx < 0 ? D_LEFT : D_RIGHT;
-    else if (LV_ABS(dy) > LV_ABS(dx) && LV_ABS(dy) > NAV_START_PX) dir = dy < 0 ? D_UP : D_DOWN;
+    // inside a menu the way back needs a longer, clearly straight swipe, so that scrolling a list or tapping never leaves the menu by accident
+    const int start = s_cur >= 0 ? 40 : NAV_START_PX, dom = s_cur >= 0 ? 2 : 1;
+    if (LV_ABS(dx) >= dom * LV_ABS(dy) && LV_ABS(dx) > start) dir = dx < 0 ? D_LEFT : D_RIGHT;
+    else if (LV_ABS(dy) > dom * LV_ABS(dx) && LV_ABS(dy) > start) dir = dy < 0 ? D_UP : D_DOWN;
     else return;
     if (s_cur >= 0 && dir != (s_cur ^ 1)) return;           // in a menu: only the way back
     int from = s_cur;
+    if (from >= 0) memcpy(s_menu_img[from], s_shadow, IMG_BYTES);   // the open menu may have changed (taps, scroll): its image is what slides out
     if (nav_run(dir, x0, y0)) {
         if (from < 0) {
             memcpy(s_home_img, s_shadow, IMG_BYTES);
@@ -1420,6 +1433,28 @@ static void nav_poll(void)
     g_nav_frames = g_nav_us = 0;
 }
 
+// An app opens from a menu (tap on its pill) and closes back to that menu. LVGL loads the screens; the swipe navigation just stays quiet.
+void nav_app_open(lv_obj_t *scr)
+{
+    s_app_active = true;
+    lv_screen_load(scr);
+}
+
+void nav_app_home(void)                  // an app's "home" button: straight back to the main (gauge) screen
+{
+    s_app_active = false;
+    s_cur = -1;
+    lv_screen_load(s_home_scr);
+    lv_obj_invalidate(lv_screen_active());
+}
+
+void nav_app_close(void)
+{
+    s_app_active = false;
+    if (s_cur >= 0) lv_screen_load(s_menu_scr[s_cur]);
+    lv_obj_invalidate(lv_screen_active());
+}
+
 static void nav_init(lv_obj_t *home)
 {
     s_shadow = heap_caps_aligned_alloc(64, IMG_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1432,10 +1467,10 @@ static void nav_init(lv_obj_t *home)
         return;
     }
     s_home_scr = home;
-    s_menu_scr[D_LEFT] = nav_menu_create("MENU DROITE", LV_SYMBOL_RIGHT, 0x1E6FD9);   // reached by swiping left
-    s_menu_scr[D_RIGHT] = nav_menu_create("MENU GAUCHE", LV_SYMBOL_LEFT, 0x8A2BE2);
-    s_menu_scr[D_UP] = nav_menu_create("MENU BAS", LV_SYMBOL_DOWN, 0x1FA855);
-    s_menu_scr[D_DOWN] = nav_menu_create("MENU HAUT", LV_SYMBOL_UP, 0xE0801A);
+    s_menu_scr[D_LEFT] = watch_screen_apps();        // swipe left: apps (the app screen sits on the right of home)
+    s_menu_scr[D_RIGHT] = watch_screen_widgets();    // swipe right: clock + activity rings (on the left of home)
+    s_menu_scr[D_UP] = watch_screen_control();       // swipe up: control centre
+    s_menu_scr[D_DOWN] = watch_screen_notifs();      // swipe down: notifications
     s_capture = true;                                                   // render each menu once, into its image
     for (int i = 0; i < 4; i++) {
         lv_screen_load(s_menu_scr[i]);
@@ -1659,6 +1694,8 @@ void app_main(void)
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, touch_read_cb);
+    lv_indev_set_scroll_limit(indev, 28);   // px of finger travel before a press becomes a scroll: a tap with a little jitter stays a tap
+    lv_indev_set_scroll_throw(indev, 35);   // more friction after a flick (default 10): the list stops sooner and the snap lands on the right pill
 
 #if __has_include("esp32p4_ui.h")
     // UI exported by the LVGL Pro Editor from ../ui/esp32p4_ui (start screen: screens/screen1.xml)
