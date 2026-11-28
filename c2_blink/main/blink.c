@@ -54,6 +54,10 @@ static const ble_uuid128_t UUID_SVC  = BLE_UUID128_INIT(UUID_BYTES(0x01));
 static const ble_uuid128_t UUID_MEAS = BLE_UUID128_INIT(UUID_BYTES(0x02));
 static const ble_uuid128_t UUID_CMD  = BLE_UUID128_INIT(UUID_BYTES(0x03));
 static const ble_uuid128_t UUID_CAP  = BLE_UUID128_INIT(UUID_BYTES(0x04));
+static const ble_uuid128_t UUID_OTA_CTL  = BLE_UUID128_INIT(UUID_BYTES(0x05));    // protocol v3: firmware update over Bluetooth
+static const ble_uuid128_t UUID_OTA_DATA = BLE_UUID128_INIT(UUID_BYTES(0x06));
+static uint16_t s_ota_ctl_handle;
+static char s_fw_ver[24] = "?", s_hw_ver[8] = "?";        // sent by the P4 ("$VER <fw> <hw>"), served by the Device Information service
 
 static void p4_send(const char *line)
 {
@@ -117,6 +121,74 @@ static int cmd_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
     return BLE_ATT_ERR_UNLIKELY;
 }
 
+// hex helpers for the P4 link
+static uint16_t crc16(const uint8_t *p, int n)                // CRC-16/CCITT-FALSE: protects every OTA line of the C2 <-> P4 serial link
+{
+    uint16_t c = 0xFFFF;
+    while (n--) {
+        c ^= (uint16_t)(*p++) << 8;
+        for (int i = 0; i < 8; i++) c = (c & 0x8000) ? (uint16_t)((c << 1) ^ 0x1021) : (uint16_t)(c << 1);
+    }
+    return c;
+}
+
+static int hex_encode(char *dst, const uint8_t *src, int n)
+{
+    static const char *h = "0123456789ABCDEF";
+    for (int i = 0; i < n; i++) { dst[2 * i] = h[src[i] >> 4]; dst[2 * i + 1] = h[src[i] & 15]; }
+    return 2 * n;
+}
+
+static int hex_decode(uint8_t *dst, const char *src, int max)
+{
+    int n = 0;
+    while (src[0] && src[1] && n < max) {
+        char t[3] = { src[0], src[1], 0 };
+        dst[n++] = (uint8_t)strtoul(t, NULL, 16);
+        src += 2;
+    }
+    return n;
+}
+
+// OTA Control (write + notify) and OTA Data (write without response): forwarded to the P4 as "$OTAC <hex>" and "$OTAD <hex>" lines
+static int ota_forward(const char *tag, struct ble_gatt_access_ctxt *ctxt)
+{
+    static uint8_t buf[256];
+    static char line[2 * 256 + 16];
+    uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+    if (len > sizeof(buf)) len = sizeof(buf);
+    if (!len || os_mbuf_copydata(ctxt->om, 0, len, buf) != 0) return 0;
+    int n = snprintf(line, sizeof(line), "%s ", tag);
+    n += hex_encode(line + n, buf, len);
+    const uint16_t cc = crc16(buf, len);
+    const uint8_t cb[2] = { (uint8_t)(cc >> 8), (uint8_t)cc };
+    n += hex_encode(line + n, cb, 2);
+    line[n++] = '\n';
+    uart_write_bytes(UART_NUM_0, line, n);
+    return 0;
+}
+
+static int ota_ctl_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) return ota_forward("$OTAC", ctxt);
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) return 0;
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+static int ota_data_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) return ota_forward("$OTAD", ctxt);
+    return BLE_ATT_ERR_UNLIKELY;
+}
+
+// Device Information (0x180A): manufacturer, model, firmware revision (from the P4), hardware revision (from the P4)
+static int dis_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
+    const char *v = (const char *)arg;
+    return os_mbuf_append(ctxt->om, v, strlen(v)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
 static int bat_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
@@ -134,6 +206,8 @@ static const struct ble_gatt_svc_def k_svcs[] = {
             { .uuid = &UUID_MEAS.u, .access_cb = meas_access, .val_handle = &s_meas_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
             { .uuid = &UUID_CMD.u, .access_cb = cmd_access, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP },
             { .uuid = &UUID_CAP.u, .access_cb = cap_access, .val_handle = &s_cap_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
+            { .uuid = &UUID_OTA_CTL.u, .access_cb = ota_ctl_access, .val_handle = &s_ota_ctl_handle, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_NOTIFY },
+            { .uuid = &UUID_OTA_DATA.u, .access_cb = ota_data_access, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE },
             { 0 },
         },
     },
@@ -142,6 +216,17 @@ static const struct ble_gatt_svc_def k_svcs[] = {
         .uuid = BLE_UUID16_DECLARE(0x180F),
         .characteristics = (struct ble_gatt_chr_def[]) {
             { .uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = bat_access, .val_handle = &s_bat_handle, .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
+            { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x180A),
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            { .uuid = BLE_UUID16_DECLARE(0x2A29), .access_cb = dis_access, .arg = (void *)"Linea", .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = BLE_UUID16_DECLARE(0x2A24), .access_cb = dis_access, .arg = (void *)"Mesure 150", .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = BLE_UUID16_DECLARE(0x2A26), .access_cb = dis_access, .arg = (void *)s_fw_ver, .flags = BLE_GATT_CHR_F_READ },
+            { .uuid = BLE_UUID16_DECLARE(0x2A27), .access_cb = dis_access, .arg = (void *)s_hw_ver, .flags = BLE_GATT_CHR_F_READ },
             { 0 },
         },
     },
@@ -154,7 +239,11 @@ static int ble_gap_cb(struct ble_gap_event *ev, void *arg)
 {
     switch (ev->type) {
     case BLE_GAP_EVENT_CONNECT:
-        if (ev->connect.status == 0) { s_conn = ev->connect.conn_handle; s_ble_conn = 1; p4_send("$CONN\n"); }
+        if (ev->connect.status == 0) {
+            s_conn = ev->connect.conn_handle; s_ble_conn = 1; p4_send("$CONN\n");
+            struct ble_gap_upd_params up = { .itvl_min = 6, .itvl_max = 12, .latency = 0, .supervision_timeout = 400 };     // 7.5 - 15 ms: faster firmware updates
+            ble_gap_update_params(ev->connect.conn_handle, &up);
+        }
         else ble_advertise();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
@@ -243,6 +332,16 @@ static void p4_rx_task(void *arg)
                 if (s_sub_meas) { uint8_t b[8]; meas_pack(b); notify(s_meas_handle, b, sizeof(b)); }
                 if (s_sub_bat && s_bat != last_bat) { uint8_t v = s_bat; notify(s_bat_handle, &v, 1); }
                 last_bat = s_bat;
+            } else if (strncmp(line, "$OTAN ", 6) == 0) {              // OTA notification from the P4: forward it to the phone
+                uint8_t b[16];
+                const int nb = hex_decode(b, line + 6, sizeof(b));
+                if (nb > 2 && crc16(b, nb - 2) == (uint16_t)((b[nb - 2] << 8) | b[nb - 1])) notify(s_ota_ctl_handle, b, nb - 2);
+            } else if (strncmp(line, "$VER ", 5) == 0) {               // "$VER <firmware> <hardware>": served by the Device Information service
+                char fw[24] = "", hw[8] = "";
+                if (sscanf(line + 5, "%23s %7s", fw, hw) >= 1) {
+                    strncpy(s_fw_ver, fw, sizeof(s_fw_ver) - 1);
+                    if (hw[0]) strncpy(s_hw_ver, hw, sizeof(s_hw_ver) - 1);
+                }
             } else if (strncmp(line, "$CAP ", 5) == 0) {             // guided measurement: "$CAP <type> <mm100> <label>"
                 int type, val, pos = 0;
                 if (sscanf(line + 5, "%d %d %n", &type, &val, &pos) >= 2) {
@@ -268,9 +367,9 @@ static void p4_rx_task(void *arg)
 
 static void p4_link_start(void)
 {
-    uart_config_t uc = { .baud_rate = 115200, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
+    uart_config_t uc = { .baud_rate = 921600, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
                          .stop_bits = UART_STOP_BITS_1, .source_clk = UART_SCLK_DEFAULT };
-    uart_driver_install(UART_NUM_0, 512, 512, 0, NULL, 0);
+    uart_driver_install(UART_NUM_0, 1024, 2048, 0, NULL, 0);
     uart_param_config(UART_NUM_0, &uc);
     uart_set_pin(UART_NUM_0, GPIO_NUM_20, GPIO_NUM_19, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);   // TXD0 -> P4 GPIO19, RXD0 <- P4 GPIO20
     xTaskCreate(p4_rx_task, "p4_rx", 4096, NULL, 4, NULL);

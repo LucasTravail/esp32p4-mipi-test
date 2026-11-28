@@ -1540,6 +1540,7 @@ void nav_app_close(void)
 
 void guided_init(void);                              // app_guided.c
 void sleep_start(void);                              // sleep.c: screen sleep + auto power-off
+void ota_ui_init(void);                              // ota.c: firmware update over Bluetooth
 void watch_toast_init(void);                         // watch_ui.c: connection banner
 static void nav_init(lv_obj_t *home)
 {
@@ -1791,6 +1792,7 @@ void app_main(void)
 #if UI_CALIPER
     guided_init();                                   // phone-driven guided measurement (app_guided.c)
     sleep_start();
+    ota_ui_init();
     watch_toast_init();
     nav_init(caliper_create());
 #endif

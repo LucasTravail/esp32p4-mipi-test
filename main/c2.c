@@ -208,7 +208,7 @@ static const note_t s_snd_cmd[]  = { {1568,50} };               // a command fro
 // on every change and at least once a second.
 static void c2_stream_task(void *arg)
 {
-    int last = 0x7fffffff, last_unit = -1, idle = 0;
+    int last = 0x7fffffff, last_unit = -1, idle = 0, ver_ticks = 0;
     for (;;) {
         int m = encoder_mm100(), u = g_unit_inch;
         if (m != last || u != last_unit || ++idle >= 10) {
@@ -216,6 +216,11 @@ static void c2_stream_task(void *arg)
             int n = snprintf(b, sizeof(b), "$M %d %d %d %d\n", m, u, g_bat_pct, g_bat_charging);
             uart_write_bytes(C2_UART, b, n);
             last = m; last_unit = u; idle = 0;
+        }
+        if (ver_ticks++ % 50 == 0) {                             // every 5 s: the C2 serves it as Firmware / Hardware Revision (Device Information)
+            char v[48];
+            const int vn = snprintf(v, sizeof(v), "$VER %s %s\n", FW_VERSION, HW_VERSION);
+            uart_write_bytes(C2_UART, v, vn);
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -233,6 +238,7 @@ void c2_send_capture(int type, int mm100, const char *label)
     uart_write_bytes(C2_UART, b, n);
 }
 
+void ota_feed(int type, const uint8_t *b, int len);   // ota.c: firmware update over Bluetooth
 void sleep_activity(void);              // sleep.c
 int sleep_screen_off(void);
 
@@ -250,21 +256,32 @@ void power_off_now(void)
 
 static void c2_link_task(void *arg)
 {
-    char line[96];
+    static char line[560];                  // an OTA data line is 6 + 2 x 242 characters
     char last_ble[96] = "";
     int n = 0;
     uart_flush_input(C2_UART);
     for (;;) {
-        uint8_t ch;
-        if (uart_read_bytes(C2_UART, &ch, 1, pdMS_TO_TICKS(100)) != 1) continue;
+        uint8_t blk[128];
+        const int got = uart_read_bytes(C2_UART, blk, sizeof(blk), pdMS_TO_TICKS(100));
+        if (got <= 0) continue;
+        for (int bi = 0; bi < got; bi++) {
+        const uint8_t ch = blk[bi];
         if (ch == '\n') {
             line[n] = 0;
             for (int i = 0; i < n; i++) if (line[i] < 32 || line[i] > 126) line[i] = '.';
-            if (n && (strncmp(line, "$BLE", 4) != 0 || strcmp(line, last_ble) != 0)) cdc_log("c2 rx: %s", line);   // the 3 s status line only when it changes
+            if (n && strncmp(line, "$OTA", 4) != 0 && (strncmp(line, "$BLE", 4) != 0 || strcmp(line, last_ble) != 0)) cdc_log("c2 rx: %s", line);   // the 3 s status line only when it changes
             if (strncmp(line, "$BLE", 4) == 0) { const char *cp = strstr(line, "conn="); if (cp) g_ble_connected = atoi(cp + 5) != 0; }   // status line every 3 s keeps the state right
             if (strncmp(line, "$BLE", 4) == 0) { strncpy(last_ble, line, sizeof(last_ble) - 1); last_ble[sizeof(last_ble) - 1] = 0; }
-            if (strncmp(line, "$CMD", 4) == 0 || strstr(line, "$CONN") || strstr(line, "$DISC")) sleep_activity();   // the phone is talking: wake / restart the idle timers
-            if (strncmp(line, "$CMDX ", 6) == 0) {                      // protocol v2 commands (guided measurement)
+            if (strncmp(line, "$CMD", 4) == 0 || strncmp(line, "$OTAC", 5) == 0 || strstr(line, "$CONN") || strstr(line, "$DISC")) sleep_activity();   // the phone is talking: wake / restart the idle timers
+            if (strncmp(line, "$OTAC ", 6) == 0 || strncmp(line, "$OTAD ", 6) == 0) {      // firmware update: control / data from the phone
+                static uint8_t ob[252];
+                int on = 0;
+                for (const char *h = line + 6; h[0] && h[1] && on < (int)sizeof(ob); h += 2) {
+                    char t[3] = { h[0], h[1], 0 };
+                    ob[on++] = (uint8_t)strtoul(t, NULL, 16);
+                }
+                ota_feed(line[4] == 'C' ? 0 : 1, ob, on);
+            } else if (strncmp(line, "$CMDX ", 6) == 0) {                      // protocol v2 commands (guided measurement)
                 uint8_t cb[20];
                 int cn = 0;
                 for (const char *h = line + 6; h[0] && h[1] && cn < 20; h += 2) {
@@ -290,6 +307,7 @@ static void c2_link_task(void *arg)
             } else if (strstr(line, "$DISC")) {
                 cdc_log("c2: BLE disconnected");
                 g_ble_connected = 0;
+                ota_feed(2, NULL, 0);
                 g_ble_event = 2;
                 guided_disconnect();
                 buzzer_play(s_snd_disc, sizeof(s_snd_disc) / sizeof(s_snd_disc[0]));
@@ -303,6 +321,7 @@ static void c2_link_task(void *arg)
             n = 0;
         } else if (n < (int)sizeof(line) - 1) {
             line[n++] = (char)ch;
+        }
         }
     }
 }
@@ -426,9 +445,9 @@ void c2_run(void)
     gpio_config_t o = { .pin_bit_mask = (1ULL << PIN_C2_EN) | (1ULL << PIN_C2_BOOT), .mode = GPIO_MODE_OUTPUT };
     gpio_config(&o);
     buzzer_init();
-    uart_config_t uc = { .baud_rate = 115200, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
+    uart_config_t uc = { .baud_rate = 921600, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,      // fast link: firmware updates pass through it
                          .stop_bits = UART_STOP_BITS_1, .source_clk = UART_SCLK_DEFAULT };
-    uart_driver_install(C2_UART, 512, 0, 0, NULL, 0);
+    uart_driver_install(C2_UART, 8192, 2048, 0, NULL, 0);
     uart_param_config(C2_UART, &uc);
     uart_set_pin(C2_UART, PIN_C2_TX, PIN_C2_RX, -1, -1);
     gpio_set_level(PIN_C2_BOOT, 1);
@@ -436,7 +455,7 @@ void c2_run(void)
     vTaskDelay(pdMS_TO_TICKS(50));
     if (C2_ENABLE) {
         gpio_set_level(PIN_C2_EN, 1);
-        xTaskCreate(c2_link_task, "c2_link", 3072, NULL, 3, NULL);
+        xTaskCreate(c2_link_task, "c2_link", 6144, NULL, 3, NULL);
         xTaskCreate(c2_stream_task, "c2_stream", 3072, NULL, 3, NULL);
     }   // else: EN stays low, the C2 is held in reset
     xTaskCreate(c2_inputs_task, "c2_inputs", 3072, NULL, 3, NULL);

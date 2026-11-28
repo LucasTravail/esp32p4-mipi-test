@@ -467,6 +467,7 @@ lv_obj_t *watch_screen_widgets(void)
 
 // ---- Short banner over whatever screen is shown when a phone connects / disconnects (same moment as the beep) ----
 extern volatile int g_ble_event;          // c2.c
+extern char g_toast_text[32];             // ota.c
 static lv_obj_t *s_toast, *s_toast_lbl, *s_toast_icon;
 static int s_toast_ms;
 
@@ -479,10 +480,11 @@ static void toast_cb(lv_timer_t *t)
     const int ev = g_ble_event;
     if (ev) {
         g_ble_event = 0;
-        g_wave_req = ev;                      // connect: one soft blue wave behind the interface; disconnect: a short contracting one
+        if (ev != 3) g_wave_req = ev;                      // connect: one soft blue wave behind the interface; disconnect: a short contracting one
         const int on = ev == 1;
-        lv_obj_set_style_bg_color(s_toast_icon, lv_color_hex(on ? 0x0A84FF : 0x4A4F63), 0);
-        lv_label_set_text(s_toast_lbl, on ? "Connecte" : "Deconnecte");
+        lv_obj_set_style_bg_color(s_toast_icon, lv_color_hex(ev == 3 ? 0x34C759 : (on ? 0x0A84FF : 0x4A4F63)), 0);
+        lv_label_set_text(lv_obj_get_child(s_toast_icon, 0), ev == 3 ? LV_SYMBOL_OK : LV_SYMBOL_BLUETOOTH);
+        lv_label_set_text(s_toast_lbl, ev == 3 ? g_toast_text : (on ? "Connecte" : "Deconnecte"));
         lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(s_toast);
         s_toast_ms = 1600;

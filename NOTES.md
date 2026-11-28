@@ -173,6 +173,14 @@ a short contracting version on disconnect; the connect sound is a low rising swe
 Calibration: ENC_COUNTS_PER_MM 506.8 (22.00 and 7.90 mm bearings read 24.00 and 8.75 at 468.58); a ~0.2 mm constant offset may remain (zero with fully closed jaws).
 Known: after a flash the USB port sometimes does not come back (replug); the C2 flash flow is C2_PROBE 1 in main.c, flash, wait "flashed and verified", C2_PROBE 0, flash.
 
+## Firmware update over Bluetooth (OTA, BLE protocol v3, ota.c)
+Partitions: nvs, otadata, phy_init, ota_0, ota_1 (3 MB each, 8 MB flash); rollback enabled (a new image confirms itself 8 s after boot). First install with this table = full USB flash.
+Bytes path: phone -> C2 (OTA Control 7f3b0005 / OTA Data 7f3b0006) -> UART 921600 "$OTAC / $OTAD <hex><crc16>" -> c2_link_task -> ota_feed() queue -> ota_task (esp_ota_*). Answers "$OTAN".
+The serial link corrupts about 1 line in 1000 at 921600: every OTA line carries a CRC-16, damaged / truncated lines are dropped and recovered by the NAK mechanism; `CONFIG_UART_ISR_IN_IRAM=y`.
+Version: PROJECT_VER in the top CMakeLists.txt (-> FW_VERSION in board.h, About screen, Device Information 0x2A26 via "$VER"). Update file = build/esp32p4_mipi_test.bin.
+Tested from a PC with bleak (scratchpad ota_test.py): normal update, abort, truncated image (code 6), link cut, deliberately crashing image (rolled back to the previous version). ~7 KB/s, 3.6 min.
+The C2 is NOT updated by this (still flashed by the P4 with the C2_PROBE 1 flow).
+
 ## Next ideas
 Phone app (Flutter, repo `caliper-app`): test the guided measurement on a real phone;
 Test the AS5311 with a real magnetic ruler (direction, scale, noise); calibrate `BAT_CAL`; fix the power path and the charger indication

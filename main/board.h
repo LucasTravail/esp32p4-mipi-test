@@ -8,7 +8,11 @@
 // Product identity (About screen, Bluetooth name). The BLE name is built into the ESP8684 firmware (c2_blink/main/blink.c DEV_NAME): keep both in sync.
 #define PRODUCT_NAME      "Linea mesure"
 #define PRODUCT_RANGE_MM  150                 // 150, 200, ... depending on the model
-#define FW_VERSION        "1.0.0"
+#ifdef FW_VERSION_STR
+#define FW_VERSION        FW_VERSION_STR        // from PROJECT_VER in the top CMakeLists.txt
+#else
+#define FW_VERSION        "0.0.0"
+#endif
 #if BOARD_V07
 #define HW_VERSION        "V07"
 #else

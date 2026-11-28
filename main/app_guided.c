@@ -239,3 +239,8 @@ void guided_init(void)                                   // call once after LVGL
     ui_home_create(s_scr, 0x1B2433, 0x32465A, LV_SYMBOL_CLOSE, 30, home_cb);      // cancel: curved band on the bottom edge
     lv_timer_create(tick, 50, NULL);
 }
+
+int guided_busy(void)                                    // a guided measurement is running: no firmware update then
+{
+    return s_state != G_IDLE;
+}
