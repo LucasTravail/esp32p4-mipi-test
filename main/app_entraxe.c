@@ -16,6 +16,8 @@
 #include <string.h>
 #include "lvgl.h"
 
+lv_font_t *ui_big_font(void);                             // ui_font.c: one shared 60 px digit font
+
 extern const uint8_t value_font_start[] asm("_binary_value_font_ttf_start");
 extern const uint8_t value_font_end[] asm("_binary_value_font_ttf_end");
 extern void (*volatile g_main_button_hook)(void);        // c2.c
@@ -326,7 +328,7 @@ static void build(void)
     s_dot1 = bar(s_diag, 84, 24, 12, 12);
     s_dot2 = bar(s_diag, 234, 24, 12, 12);
 
-    if (!s_big) s_big = lv_tiny_ttf_create_data(value_font_start, (size_t)(value_font_end - value_font_start), 60);
+    if (!s_big) s_big = ui_big_font();
     s_step  = label(s_scr, &lv_font_montserrat_14, COL_DIM, -150);
     s_title = label(s_scr, &lv_font_montserrat_28, EX_COL, -122);
     s_val   = label(s_scr, s_big ? s_big : &lv_font_montserrat_48, 0xFFFFFF, -2);

@@ -450,18 +450,33 @@ static void about_row(lv_obj_t *scr, int y, const char *label, const char *value
     lv_obj_align(v, LV_ALIGN_TOP_LEFT, 32, 26);
 }
 
+void factory_open(void);                  // setup.c
+static void factory_cb(lv_event_t *e)
+{
+    (void)e;
+    ui_beep(523, 70);
+    factory_open();
+}
+
 lv_obj_t *watch_screen_widgets(void)
 {
     lv_obj_t *scr = base_screen(0x1B1030, NULL);
     about_row(scr, 52, "Produit", PRODUCT_NAME " " STR_(PRODUCT_RANGE_MM));
     about_row(scr, 126, "Logiciel  -  " __DATE__, "v" FW_VERSION);
     about_row(scr, 200, "Pied a coulisse  -  course " STR_(PRODUCT_RANGE_MM) " mm", "Carte " HW_VERSION);
-    about_row(scr, 274, "Bluetooth LE  -  radio ESP8684", "Protocole v2");
-    lv_obj_t *t = lv_label_create(scr);
-    lv_label_set_text(t, "A propos");
-    lv_obj_set_style_text_font(t, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(t, lv_color_hex(COL_DIM), 0);
-    lv_obj_align(t, LV_ALIGN_BOTTOM_MID, 0, -40);
+    about_row(scr, 274, "Bluetooth LE  -  radio ESP8684", "Protocole v3");
+    lv_obj_t *fb = card(scr, 230, 52, 0x3A1A1E);            // "Mode usine": 5 s countdown, then the caliper switches off and starts again with the first-start flow
+    lv_obj_set_style_border_width(fb, 2, 0);
+    lv_obj_set_style_border_color(fb, lv_color_hex(0xFF453A), 0);
+    lv_obj_set_style_bg_color(fb, lv_color_hex(0x5A2A30), LV_STATE_PRESSED);
+    lv_obj_add_flag(fb, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(fb, LV_ALIGN_TOP_MID, 0, 352);
+    lv_obj_t *fl = lv_label_create(fb);
+    lv_label_set_text(fl, "Mode usine");
+    lv_obj_set_style_text_font(fl, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(fl, lv_color_white(), 0);
+    lv_obj_center(fl);
+    lv_obj_add_event_cb(fb, factory_cb, LV_EVENT_CLICKED, NULL);
     return scr;
 }
 

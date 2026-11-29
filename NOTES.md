@@ -1,4 +1,4 @@
-# Project notes (V07 bring-up in progress, last update 2026-11-27) — read this first in a new session
+﻿# Project notes (V07 bring-up in progress, last update 2026-11-27) â€” read this first in a new session
 
 ESP32-P4 (rev < v3.0), ESP-IDF 5.5.5, LVGL 9.5. Round 466x466 AMOLED (CH13613 / TT151AMC82C, 1 DSI lane @ 250 Mbps,
 do not raise it), CST9217 touch. Digital-caliper UI: round gauge, +/-150 mm = one full turn. A second chip, an ESP8684
@@ -14,7 +14,7 @@ The 1200-bps CDC trick reboots into the ROM loader: never break it. Logs: USB CD
   rerun, the build resumes.
 - If a COM port "cannot be configured / device not functioning" after a reflash: unplug/replug the USB cable.
 
-## How the display is driven (main/main.c) — hard-won, do not redo
+## How the display is driven (main/main.c) â€” hard-won, do not redo
 - IDF DPI video path stalls after 1 frame: not used. Pixels go by DCS RAMW 0x2C / RAMWC 0x3C in HS (`dcs_lw_tx = 0`).
 - Panel needs SWIRE 0x6C=0xA5 and brightness 0x51=0xFF, else black. Windows must be even-aligned, COL_OFFSET 6.
 - The IDF DBI driver enables command ACK: a bus turn-around after EVERY packet was the real speed limit (~7 MB/s).
@@ -34,7 +34,7 @@ Suspects left: buck-boost U9 MODE pin tied low through R19 (power-save mode, try
 very poor ground plane, DSI traces with 2 vias each. Next PCB: 4 layers, solid ground plane, 100 ohm DSI pair matched inside the pair
 (inter-lane matching is loose at 250 Mbps), no/symmetric vias, bigger and more local decoupling.
 
-## Power circuit (read from the schematic) — KNOWN FLAWS, fix on the next PCB
+## Power circuit (read from the schematic) â€” KNOWN FLAWS, fix on the next PCB
 - Latch: SW3 (battery side) -> Q9 pulls the gate of PMOS Q12 low; Q10 driven by PWR_OFF (GPIO17) HIGH also pulls it low = HOLD ON.
   GPIO17 low = power off (battery only). PWR_ON (GPIO18) = divider 100k/330k of the SW3 node, HIGH while the button is pressed.
 - The USB-C VBUS pins and the drain of Q12 are the SAME net (VUSB), which also feeds the charger input and the buck-boost (U9).
@@ -180,6 +180,25 @@ The serial link corrupts about 1 line in 1000 at 921600: every OTA line carries 
 Version: PROJECT_VER in the top CMakeLists.txt (-> FW_VERSION in board.h, About screen, Device Information 0x2A26 via "$VER"). Update file = build/esp32p4_mipi_test.bin.
 Tested from a PC with bleak (scratchpad ota_test.py): normal update, abort, truncated image (code 6), link cut, deliberately crashing image (rolled back to the previous version). ~7 KB/s, 3.6 min.
 The C2 is NOT updated by this (still flashed by the P4 with the C2_PROBE 1 flow).
+
+## First start flow and Mode usine (setup.c)
+About screen (swipe right) has a red "Mode usine" button: 5 s countdown (touch or main button cancels), then the NVS flag "setup" (namespace "linea") is erased and the caliper switches off
+(on USB it restarts instead). A start without the flag (also a brand new board) runs: 1. LINEA logo (ruler line growing, one note per letter, the blue wave behind it, "MESURE 150"),
+2. language list (curved list like the apps, flag + name, caliper 2.5 mm per language + main button, or touch; 22 languages (the best known first), only French works, the others say "Bientot disponible"),
+3. QR code (placeholder address https://linea-mesure.example/app, change `k_url`) and "Commencer" (or main button). The language is stored in NVS ("lang", `g_language`).
+Do not use lv_obj clip_corner / group opacity on many small objects here: the LVGL heap is 128 KB and an off-screen buffer allocation failure panicked the board (flags are plain rectangles).
+Tested by simulating the main button and the factory button over Bluetooth with a temporary hook (removed). The animation itself has not been seen by Claude: only the log and the stability.
+
+## Freeze after the zero in a guided measurement: LVGL heap exhausted by the digit fonts (fixed in 1.2.1)
+Each `lv_tiny_ttf` font keeps its own cache of rendered glyphs in the LVGL heap: about 23 KB once every digit has been shown. Every app had its own copy (7 fonts), and the heap was 128 KB with
+32 % used at idle, so real readings (all the digits appear while the caliper moves) ended in an allocation failure, where LVGL loops for ever (LV_ASSERT) = a frozen caliper that had to be switched off.
+Fixes: one shared 60 px font (`ui_big_font()` in ui_font.c), LVGL heap 192 KB (21 % used at idle, 177 KB of internal RAM left), the LVGL task is registered with the task watchdog (8 s, panic = reboot:
+`CONFIG_ESP_TASK_WDT_PANIC=y`, it was only printing before). The periodic "perf:" log line now shows the LVGL heap use and the internal RAM left: watch it when adding screens.
+The first-start logo now starts from `nav_init()` (setup_boot_hook) so the home screen is never drawn first.
+
+Zero prompt (ui_zero.c): an explanatory diagram, not a drawing of the caliper (a redrawn caliper was tried and dropped): a graduated rail, a solid stop on the left, a block that glides to the stop with
+a trail of fine chevrons, a flash and a spreading ring at the contact (the zero), then it fades out and comes back from the right. Every app that asks for a zero uses it. Startup logo (setup.c): the
+three-bar LINEA mark (middle bar shorter on the left, from the packaging artwork) slides in, then the wide-tracked "LINEA" wordmark and "MESURE 150".
 
 ## Next ideas
 Phone app (Flutter, repo `caliper-app`): test the guided measurement on a real phone;

@@ -22,6 +22,7 @@ void sleep_activity(void);                             // sleep.c: a touch / but
 #include "soc/lp_system_reg.h"
 #include "soc/mipi_dsi_host_struct.h"
 #include "esp_heap_caps.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
@@ -465,7 +466,9 @@ void wave_play(int mode);
 
 static void lvgl_task(void *arg)
 {
+    esp_task_wdt_add(NULL);                      // if this task stops for 8 s (a UI freeze) the chip reboots by itself
     for (;;) {
+        esp_task_wdt_reset();
         if (g_lvgl_pause) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
         nav_poll();
         int64_t t0 = esp_timer_get_time();
@@ -474,8 +477,11 @@ static void lvgl_task(void *arg)
         if (g_wave_req) { const int w = g_wave_req; g_wave_req = 0; wave_play(w == 1 ? 0 : 1); continue; }
         static int64_t last;
         if (t0 - last > 2000000) {
-            cdc_log("perf: handler %d ms, flush %d ms (%d flushes, %d px) per 2 s", (int)(g_lv_us / 1000),
-                    (int)(g_fl_us / 1000), g_fl_n, g_fl_px);
+            lv_mem_monitor_t mon;
+            lv_mem_monitor(&mon);
+            cdc_log("perf: handler %d ms, flush %d ms (%d flushes, %d px) per 2 s; lvgl heap %d%% used, %u KB free, biggest block %u KB, internal RAM free %u KB", (int)(g_lv_us / 1000),
+                    (int)(g_fl_us / 1000), g_fl_n, g_fl_px, (int)mon.used_pct, (unsigned)(mon.free_size / 1024), (unsigned)(mon.free_biggest_size / 1024),
+                    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
             g_lv_us = g_fl_us = 0; g_fl_n = g_fl_px = 0; last = t0;
         }
         vTaskDelay(pdMS_TO_TICKS(wait_ms < 10 ? 10 : (wait_ms > 100 ? 100 : wait_ms)));
@@ -1419,11 +1425,12 @@ void wave_play(int mode)
             xTaskNotifyGive(s_wtask);
         }
         const uint16_t *f = s_wbuf[i & 1];
+        esp_task_wdt_reset();
         te_wait();
         set_window(0, 0, LCD_H - 1, LCD_V - 1);
         dsi_begin();
         for (int y = 0; y < LCD_V; y++) dsi_pixels(f + y * LCD_H, LCD_H);
-        if (i + 1 < total) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (i + 1 < total) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000));      // the other core did not answer for 3 s: do not wait for ever
     }
     s_capture = false;
     const int ms = (int)((esp_timer_get_time() - t0) / 1000);
@@ -1541,6 +1548,8 @@ void nav_app_close(void)
 void guided_init(void);                              // app_guided.c
 void sleep_start(void);                              // sleep.c: screen sleep + auto power-off
 void ota_ui_init(void);                              // ota.c: firmware update over Bluetooth
+void setup_init(void);                               // setup.c: first start flow (logo, language, QR code) and factory mode
+void setup_boot_hook(void);
 void watch_toast_init(void);                         // watch_ui.c: connection banner
 static void nav_init(lv_obj_t *home)
 {
@@ -1551,6 +1560,7 @@ static void nav_init(lv_obj_t *home)
         cdc_log("nav: no PSRAM for the screen images, swipe disabled");
         s_shadow = NULL;
         lv_screen_load(home);
+        setup_boot_hook();
         return;
     }
     s_home_scr = home;
@@ -1567,6 +1577,7 @@ static void nav_init(lv_obj_t *home)
     }
     s_capture = false;
     lv_screen_load(home);
+    setup_boot_hook();                                                  // first start: the logo takes over before the home screen is ever drawn
     cdc_log("nav: screens ready, PSRAM free %u KB", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 }
 
@@ -1793,6 +1804,7 @@ void app_main(void)
     guided_init();                                   // phone-driven guided measurement (app_guided.c)
     sleep_start();
     ota_ui_init();
+    setup_init();
     watch_toast_init();
     nav_init(caliper_create());
 #endif
