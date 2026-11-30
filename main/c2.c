@@ -199,6 +199,7 @@ void buzzer_test(void)
 extern volatile int g_unit_inch;                   // main.c
 extern volatile int g_bat_pct, g_bat_charging;     // main.c: battery state, sent to the phone
 int encoder_mm100(void);                           // encoder.c
+volatile int g_live_override_on, g_live_override;   // app_guided.c: value shown on the caliper while the user fine-tunes it
 
 static const note_t s_snd_conn[] = { {520,30},{563,30},{609,30},{660,30},{715,30},{774,30},{839,30},{908,30},{984,30},{1065,30},{1154,30},{1250,30}, {0,40}, {880,220} };   // phone connected: a low rising swell then one mid note (matches the wave)
 static const note_t s_snd_disc[] = { {1568,60},{1175,110} };    // ... disconnected: falling chime
@@ -211,6 +212,7 @@ static void c2_stream_task(void *arg)
     int last = 0x7fffffff, last_unit = -1, idle = 0, ver_ticks = 0;
     for (;;) {
         int m = encoder_mm100(), u = g_unit_inch;
+        if (g_live_override_on) m = g_live_override;       // guided adjustment: the phone shows the value the caliper screen shows
         if (m != last || u != last_unit || ++idle >= 10) {
             char b[48];
             int n = snprintf(b, sizeof(b), "$M %d %d %d %d\n", m, u, g_bat_pct, g_bat_charging);

@@ -51,8 +51,9 @@ The phone asks for a named dimension, the caliper handles the zero and the captu
 1. Optional `0x12 <title>`. Then `0x10 <flags> <step> <total> <label>`.
 2. flags bit0 = 1: screen "Fermez le pied / Bouton principal = zero". First press of the main button: zero (like opcode 1), short beep, Capture type 0. Then step 3.
    flags bit0 = 0: straight to step 3 (the zero is already done).
-3. Screen "Mesurez <label> (step/total)" with the live value; the main button no longer zeroes, it **captures**. On press: beep, Capture type 1 with the value, a confirmation
-   (about 1 s), then "En attente de l'application" until the next `0x10` or `0x11`.
+3. Screen "Mesurez <label> (step/total)" with the live value; the main button no longer zeroes, it **captures** in two steps so the user can correct the value first:
+   first press = the value freezes and nothing is sent yet; screen "Ajustez <label>" with touch buttons - / + (0.01 mm per tap, repeat when held); second press = beep,
+   Capture type 1 with the **corrected** value, a confirmation (about 1 s), then "En attente de l'application" until the next `0x10` or `0x11`.
 4. Cancel on the caliper (round cross button): Capture type 2, the caliper goes home. A new `0x10` replaces the current request. A BLE disconnect ends the session.
 
 ### Capture notification (little-endian, 6..9 bytes)
@@ -60,7 +61,7 @@ The phone asks for a named dimension, the caliper handles the zero and the captu
 | Bytes | Type | Meaning |
 |---|---|---|
 | 0 | uint8 | type: 0 = zero done, 1 = value captured, 2 = cancelled on the caliper |
-| 1..4 | int32 | position in 1/100 mm at the press (0 for types 0 and 2), always mm even if the display is in inches |
+| 1..4 | int32 | position in 1/100 mm sent by the second press, after the optional correction (0 for types 0 and 2), always mm even if the display is in inches |
 | 5 | uint8 | label length 0..3 |
 | 6.. | ASCII | label of the request |
 

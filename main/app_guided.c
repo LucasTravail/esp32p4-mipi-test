@@ -1,4 +1,4 @@
-// Guided measurement, driven by the phone app over Bluetooth (protocol v2, docs/BLE_PROTOCOL.md):
+﻿// Guided measurement, driven by the phone app over Bluetooth (protocol v2, docs/BLE_PROTOCOL.md):
 //   0x12 <title>                      context title shown on the screens
 //   0x10 <flags> <step> <total> <lab> "measure dimension <lab>" (flags bit0: zero first)
 //   0x11                              end of session: back to the normal screen
@@ -19,7 +19,8 @@ extern void (*volatile g_main_button_hook)(void);        // c2.c
 extern volatile int g_unit_inch;                         // main.c
 int encoder_mm100(void);                                 // encoder.c
 void encoder_zero(void);
-void ui_beep(unsigned hz, unsigned ms);                  // c2.c
+void ui_beep(unsigned hz, unsigned ms);
+void cdc_log(const char *fmt, ...);                  // c2.c
 void c2_send_capture(int type, int mm100, const char *label);
 void nav_app_open(lv_obj_t *scr);                        // main.c
 void nav_app_home(void);
@@ -33,7 +34,7 @@ void ui_motion_drive(lv_obj_t *m, float degrees);
 #define G_COL   0x0A84FF
 #define COL_DIM 0x8A8FA3
 
-enum { G_IDLE, G_ZERO, G_MEAS, G_CONFIRM, G_WAIT };
+enum { G_IDLE, G_ZERO, G_MEAS, G_REVIEW, G_CONFIRM, G_WAIT };
 typedef struct { uint8_t len, d[20]; } gcmd_t;
 
 static QueueHandle_t s_q;
@@ -43,6 +44,9 @@ static int s_state, s_confirm_ms, s_anchor;
 static char s_ctx[20], s_lab[4];
 static int s_stepno, s_total, s_zero_first;
 static volatile int s_pressed;
+extern volatile int g_live_override_on, g_live_override;   // c2.c: what the live stream sends to the phone
+static int s_raw, s_adj_anchor;                           // adjustment: reading at the first press, and caliper position when the adjustment started
+#define GEAR 100                                          // 1 mm of caliper travel = 0.01 mm of adjustment (as in the Entraxe / Bord apps)
 
 void guided_command(const uint8_t *b, int len)           // called from the C2 link task
 {
@@ -88,14 +92,16 @@ static void show(lv_obj_t *o, int on)
 static void set_state(int st)
 {
     char t[40];
+    cdc_log("guided: state %d -> %d", s_state, st);
     s_state = st;
     s_pressed = 0;
+    if (st != G_REVIEW) g_live_override_on = 0;
     set_text(s_title, s_ctx);
     if (s_total > 0) snprintf(t, sizeof(t), "%d / %d", s_stepno, s_total); else t[0] = 0;
     set_text(s_step, t);
     ui_zero_prompt_run(s_prompt, st == G_ZERO);
     ui_motion_run(s_motion, st == G_MEAS);
-    show(s_val, st == G_MEAS || st == G_CONFIRM);
+    show(s_val, st == G_MEAS || st == G_REVIEW || st == G_CONFIRM);
     switch (st) {
     case G_ZERO:
         set_text(s_sub, "Fermez le pied");
@@ -119,7 +125,9 @@ static void set_state(int st)
 static void end_session(void)
 {
     if (s_state == G_IDLE) return;
+    cdc_log("guided: session ended in state %d", s_state);
     s_state = G_IDLE;
+    g_live_override_on = 0;
     g_main_button_hook = NULL;                           // the main button goes back to "zero"
     ui_zero_prompt_run(s_prompt, false);
     ui_motion_run(s_motion, false);
@@ -129,6 +137,7 @@ static void end_session(void)
 static void home_cb(lv_event_t *e)                       // cancelled on the caliper
 {
     (void)e;
+    cdc_log("guided: cancel button (home band) clicked, state %d", s_state);
     if (s_state == G_IDLE) return;
     c2_send_capture(2, 0, s_lab);
     end_session();
@@ -181,8 +190,32 @@ static void tick(lv_timer_t *t)
         fmt_val(b, sizeof(b), m);
         set_text(s_val, b);
         ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));
+        if (s_pressed) {                                 // first press: freeze the value, it can be corrected before it is sent
+            s_pressed = 0;
+            const int fz = m;
+            set_state(G_REVIEW);
+            s_raw = fz;
+            cdc_log("guided: first press at %d", fz);
+            s_adj_anchor = fz;                           // from here the caliper only fine-tunes the value, geared down
+            fmt_val(b, sizeof(b), s_raw);
+            set_text(s_val, b);
+            snprintf(b, sizeof(b), "Ajustez %s", s_lab);
+            set_text(s_sub, b);
+            set_text(s_hint, "Glissez le pied pour affiner, bouton = envoyer");
+            ui_beep(1319, 60);
+        }
+        break;
+    }
+    case G_REVIEW: {
+        const int adj = s_raw + (encoder_mm100() - s_adj_anchor) / GEAR;     // sliding the caliper turns the value, geared down
+        fmt_val(b, sizeof(b), adj);
+        set_text(s_val, b);
+        g_live_override = adj;                           // the phone's live number follows the caliper screen, not the raw jaw position
+        g_live_override_on = 1;
         if (s_pressed) {
             s_pressed = 0;
+            const int m = adj;
+            cdc_log("guided: capture sent %d (caliper now %d, first press %d)", m, encoder_mm100(), s_raw);
             c2_send_capture(1, m, s_lab);
             ui_beep(1319, 60);
             ui_beep(1760, 110);

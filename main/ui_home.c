@@ -69,7 +69,7 @@ lv_obj_t *ui_home_create(lv_obj_t *parent, uint32_t col, uint32_t col_pressed, c
     lv_obj_set_size(o, 466, 466);
     lv_obj_center(o);
     lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_ADV_HITTEST);       // ADV_HITTEST: without it LVGL ignores hit_cb and the whole 466x466 object takes every touch
     home_t *h = (home_t *)lv_malloc(sizeof(home_t));
     if (!h) return o;
     h->col = lv_color_to_u32(lv_color_mix(lv_color_white(), lv_color_hex(col), 40)) & 0xFFFFFF;     // lifted towards white: a solid, less see-through band
