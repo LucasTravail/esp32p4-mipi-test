@@ -6,6 +6,7 @@
 //   ui_motion_run(m, true);                              // show + start the breathing
 //   ui_motion_drive(m, degrees);                         // extra rotation, e.g. proportional to the caliper travel
 //   ui_motion_run(m, false);                             // hide + stop
+//   ui_motion_nudge(m);                                  // touch arrows (up/down): net number of 0.01 steps tapped since ui_motion_run(m, true)
 #include <math.h>
 #include "lvgl.h"
 
@@ -19,6 +20,7 @@ typedef struct {
     float phase, drive, drive_f, off;     // off = displayed rotation (degrees, clockwise)
     lv_timer_t *timer;
     int active;
+    int nudge;                            // net taps on the arrows (+1 = up arrow = +0.01)
 } motion_t;
 
 static float norm(float a)
@@ -91,6 +93,51 @@ static void tick_cb(lv_timer_t *t)
     }
 }
 
+#define ARROW_BTN 64         // touch target
+#define ARROW_X   165        // distance of the arrows from the centre, to the right
+#define ARROW_Y   40
+
+static void arrow_draw_cb(lv_event_t *e)       // triangle in the colour of the app
+{
+    lv_obj_t *b = lv_event_get_target_obj(e);
+    motion_t *m = (motion_t *)lv_obj_get_user_data(lv_obj_get_parent(b));
+    const int up = (int)(intptr_t)lv_event_get_user_data(e);
+    lv_area_t c;
+    lv_obj_get_coords(b, &c);
+    const int cx = (c.x1 + c.x2) / 2, cy = (c.y1 + c.y2) / 2;
+    lv_draw_triangle_dsc_t d;
+    lv_draw_triangle_dsc_init(&d);
+    d.color = lv_color_hex(m ? m->accent : 0xFFFFFF);
+    d.opa = lv_obj_has_state(b, LV_STATE_PRESSED) ? LV_OPA_50 : LV_OPA_COVER;
+    d.p[0].x = cx - 16; d.p[1].x = cx + 16; d.p[2].x = cx;
+    d.p[0].y = d.p[1].y = cy + (up ? 9 : -9);
+    d.p[2].y = cy + (up ? -11 : 11);
+    lv_draw_triangle(lv_event_get_layer(e), &d);
+}
+
+static void arrow_cb(lv_event_t *e)            // tap or hold: +-0.01 per step
+{
+    lv_obj_t *b = lv_event_get_target_obj(e);
+    motion_t *m = (motion_t *)lv_obj_get_user_data(lv_obj_get_parent(b));
+    if (!m) return;
+    m->nudge += (int)(intptr_t)lv_event_get_user_data(e);
+    lv_obj_invalidate(b);
+}
+
+static void arrow_create(lv_obj_t *parent, int up)
+{
+    lv_obj_t *b = lv_obj_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, ARROW_BTN, ARROW_BTN);
+    lv_obj_align(b, LV_ALIGN_CENTER, ARROW_X, up ? -ARROW_Y : ARROW_Y);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(b, 6);
+    lv_obj_add_event_cb(b, arrow_draw_cb, LV_EVENT_DRAW_MAIN, (void *)(intptr_t)up);
+    lv_obj_add_event_cb(b, arrow_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)(up ? 1 : -1));
+    lv_obj_add_event_cb(b, arrow_cb, LV_EVENT_LONG_PRESSED_REPEAT, (void *)(intptr_t)(up ? 1 : -1));
+}
+
 lv_obj_t *ui_motion_create(lv_obj_t *parent, uint32_t accent)
 {
     lv_obj_t *o = lv_obj_create(parent);
@@ -106,6 +153,8 @@ lv_obj_t *ui_motion_create(lv_obj_t *parent, uint32_t accent)
     lv_timer_pause(m->timer);
     lv_obj_set_user_data(o, m);
     lv_obj_add_event_cb(o, draw_cb, LV_EVENT_DRAW_MAIN, NULL);
+    arrow_create(o, 1);
+    arrow_create(o, 0);
     lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
     return o;
 }
@@ -114,6 +163,7 @@ void ui_motion_run(lv_obj_t *o, bool run)
 {
     motion_t *m = (motion_t *)lv_obj_get_user_data(o);
     if (!m) return;
+    if (run) m->nudge = 0;                     // every new adjustment step starts at 0
     if (run && !m->active) {
         m->drive = m->drive_f = 0;
         m->off = BREATH_DEG * sinf(m->phase);
@@ -135,4 +185,10 @@ void ui_motion_drive(lv_obj_t *o, float degrees)
     if (degrees > 70.0f) degrees = 70.0f;
     if (degrees < -70.0f) degrees = -70.0f;
     m->drive = degrees;
+}
+
+int ui_motion_nudge(lv_obj_t *o)               // net steps tapped on the arrows, in 0.01 units
+{
+    motion_t *m = (motion_t *)lv_obj_get_user_data(o);
+    return m ? m->nudge : 0;
 }

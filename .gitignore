@@ -6,3 +6,4 @@ __pycache__/
 build_nopsram/
 sdkconfig_nopsram
 sdkconfig.nopsram
+firmware/

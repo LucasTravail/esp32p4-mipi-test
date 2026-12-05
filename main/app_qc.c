@@ -30,6 +30,7 @@ void ui_zero_prompt_run(lv_obj_t *box, bool run);
 lv_obj_t *ui_motion_create(lv_obj_t *parent, uint32_t accent);   // ui_motion.c: two arcs that move while a value is being adjusted
 void ui_motion_run(lv_obj_t *m, bool run);
 void ui_motion_drive(lv_obj_t *m, float degrees);
+int ui_motion_nudge(lv_obj_t *m);                   // touch arrows: net +-0.01 steps
 
 #define QC_COL      0x00C7BE   // the app colour (teal), used by the app list too
 #define GEAR        100        // 1/100 mm of caliper travel per 1/100 mm of adjustment: 1 mm of travel = 0.01 mm
@@ -145,7 +146,7 @@ static void tick(lv_timer_t *t)
         set_text(s_sub, "mm");
         break;
     case ST_ADJ:
-        s_adj = (m - s_anchor) / GEAR;                       // sliding the caliper turns the value, geared down
+        s_adj = (m - s_anchor) / GEAR + ui_motion_nudge(s_motion);                       // sliding the caliper turns the value, geared down
         ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));       // the arcs turn with the caliper
         fmt_mm(a, sizeof(a), s_ref_raw + s_adj, 0);
         set_text(s_val, a);
@@ -155,7 +156,7 @@ static void tick(lv_timer_t *t)
         if (press) { s_anchor = m; s_tol = TOL_DEFAULT; set_state(ST_TOL); chime(1175, 1568, 0); }
         break;
     case ST_TOL:
-        s_tol = TOL_DEFAULT + (m - s_anchor) / GEAR;
+        s_tol = TOL_DEFAULT + (m - s_anchor) / GEAR + ui_motion_nudge(s_motion);
         ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));
         if (s_tol < 1) s_tol = 1;
         if (s_tol > TOL_MAX) s_tol = TOL_MAX;

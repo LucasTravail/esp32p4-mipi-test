@@ -32,6 +32,7 @@ void ui_zero_prompt_run(lv_obj_t *box, bool run);
 lv_obj_t *ui_motion_create(lv_obj_t *parent, uint32_t accent);        // ui_motion.c
 void ui_motion_run(lv_obj_t *m, bool run);
 void ui_motion_drive(lv_obj_t *m, float degrees);
+int ui_motion_nudge(lv_obj_t *m);                   // touch arrows: net +-0.01 steps
 
 #define US_COL      0x5E5CE6   // the app colour (indigo), used by the app list too
 #define GEAR        100        // 1 mm of caliper travel = 0.01 mm of adjustment
@@ -172,7 +173,7 @@ static void tick(lv_timer_t *t)
     }
     case ST_ADJ: {
         ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));
-        s_target = s_raw + (m - s_anchor) / GEAR;
+        s_target = s_raw + (m - s_anchor) / GEAR + ui_motion_nudge(s_motion);
         fmt_mm(a, sizeof(a), s_target);
         set_text(s_val, a);
         set_text(s_sub, "cote visee");
@@ -181,7 +182,7 @@ static void tick(lv_timer_t *t)
     }
     case ST_TOL:
         ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));
-        s_tol = TOL_DEFAULT + (m - s_anchor) / GEAR;
+        s_tol = TOL_DEFAULT + (m - s_anchor) / GEAR + ui_motion_nudge(s_motion);
         if (s_tol < 1) s_tol = 1;
         if (s_tol > TOL_MAX) s_tol = TOL_MAX;
         fmt_mm(a, sizeof(a), s_tol);

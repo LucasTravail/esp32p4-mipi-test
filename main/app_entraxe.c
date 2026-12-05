@@ -36,6 +36,7 @@ void ui_zero_prompt_run(lv_obj_t *box, bool run);
 lv_obj_t *ui_motion_create(lv_obj_t *parent, uint32_t accent);   // ui_motion.c: two arcs that move while a value is being adjusted
 void ui_motion_run(lv_obj_t *m, bool run);
 void ui_motion_drive(lv_obj_t *m, float degrees);
+int ui_motion_nudge(lv_obj_t *m);                   // touch arrows: net +-0.01 steps
 
 #define EX_COL    0xFF9500   // the app colour (orange), used by the app list too
 #define COL_GREY  0x4A4F63
@@ -192,7 +193,7 @@ static void tick(lv_timer_t *t)
     case ST_A1:
     case ST_A2: {
         ui_motion_drive(s_motion, 0.03f * (float)(m - s_anchor));       // the arcs turn with the caliper
-        int v = s_raw + (m - s_anchor) / GEAR;               // sliding the caliper turns the value, geared down
+        int v = s_raw + (m - s_anchor) / GEAR + ui_motion_nudge(s_motion);               // sliding the caliper turns the value, geared down
         fmt_mm(a, sizeof(a), v);
         set_text(s_val, a);
         fmt_mm(a, sizeof(a), s_raw);
