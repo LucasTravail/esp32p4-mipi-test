@@ -185,7 +185,7 @@ The C2 is NOT updated by this (still flashed by the P4 with the C2_PROBE 1 flow)
 About screen (swipe right) has a red "Mode usine" button: 5 s countdown (touch or main button cancels), then the NVS flag "setup" (namespace "linea") is erased and the caliper switches off
 (on USB it restarts instead). A start without the flag (also a brand new board) runs: 1. LINEA logo (ruler line growing, one note per letter, the blue wave behind it, "MESURE 150"),
 2. language list (curved list like the apps, flag + name, caliper 2.5 mm per language + main button, or touch; 22 languages (the best known first), only French works, the others say "Bientot disponible"),
-3. QR code (placeholder address https://linea-mesure.example/app, change `k_url`) and "Commencer" (or main button). The language is stored in NVS ("lang", `g_language`).
+3. QR code (real APK link https://github.com/LucasTravail/caliper-app/raw/apk/linea-measure.apk, `k_url` in setup.c) and "Commencer" (or main button). The language is stored in NVS ("lang", `g_language`).
 Do not use lv_obj clip_corner / group opacity on many small objects here: the LVGL heap is 128 KB and an off-screen buffer allocation failure panicked the board (flags are plain rectangles).
 Tested by simulating the main button and the factory button over Bluetooth with a temporary hook (removed). The animation itself has not been seen by Claude: only the log and the stability.
 

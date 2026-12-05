@@ -459,7 +459,7 @@ static void qr_start(void)
     lv_obj_align(t1, LV_ALIGN_CENTER, 0, -150);
     lv_obj_t *t2 = text(s_qr, &lv_font_montserrat_28, BLUE, "l'application");
     lv_obj_align(t2, LV_ALIGN_CENTER, 0, -118);
-    static const char *k_url = "https://linea-mesure.example/app";            // placeholder address
+    static const char *k_url = "https://github.com/LucasTravail/caliper-app/raw/apk/linea-measure.apk";   // the real APK (decoded from the user's QR image)
     lv_obj_t *qr = lv_qrcode_create(s_qr);
     lv_qrcode_set_size(qr, 176);
     lv_qrcode_set_dark_color(qr, lv_color_black());
